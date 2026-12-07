@@ -1,5 +1,5 @@
 {
-  "_comment": "Renders a 3-slice pie chart with equal sectors (red/green/blue), all slices visible via bitmask 7",
+  "description": "Renders a 3-slice pie chart with equal sectors (red/green/blue), all slices visible via bitmask 7",
   "version": 8,
   "metadata": {
     "test": {

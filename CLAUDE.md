@@ -43,9 +43,9 @@ npm run test-typings
 
 Render tests:
 - Test name = folder path under `test/integration/render-tests/` (e.g. `circle-radius/literal`). `-t` matches substrings — use a trailing slash to narrow: `-t "circle-radius/"` not `-t "circle"` (also hits `circle-color`, `circle-blur`, etc.)
-- Always use `npm run test-render`, not `npx vitest` — the `pretest` hook rebuilds `dist/mapbox-gl-dev.js` and pmtiles
+- Always use `npm run test-render`, not `npx vitest` — the `pretest-render` hook rebuilds the ESM dev bundle (`dist/esm-dev/`)
 - Inspect diffs: `open test/integration/render-tests/render-tests.html`
-- Platform-specific failures → `test/ignores/<platform>.js` (prefer `todo` over `skip`, link the issue)
+- Platform-specific failures → a `skip-test` rule under `metadata.test` in the test's `style.json` (`test.json` for expression tests), matched by `platform-tag-contains`, with a `reason` that names the issue and the issue URL in `metadata.test.tickets`; see `test/integration/README.md`
 
 ### Code Quality
 
@@ -110,7 +110,6 @@ debug/ # served by `npm start`
 
 ## TypeScript
 
-- Configured with `strict: false`, but write code as if strict — no `any`, handle all `null`/`undefined`, use proper type annotations
 - Prefer explicit return types over `// @ts-expect-error` suppressions for functions that may not return a value
 - Prefer literal unions over boolean flags; allows future extension without breaking changes
 
@@ -121,7 +120,8 @@ debug/ # served by `npm start`
 - Any PR that changes rendering behavior (shader changes, draw function logic, bucket data changes) must include a render test in `test/integration/render-tests/`
 - For query behavior changes, add corresponding query tests covering all affected layer types
 - Render tests for bug fixes must fail without the fix; a tolerance loose enough to pass either way is useless
-- Every render test `style.json` must include a `_comment` field explaining what it checks; drop unused intermediate `wait` steps
+- Every render test `style.json` must start with a `description` field explaining what it checks
+- Keep render tests minimal: omit anything that can be dropped, e.g. unused `wait` steps (including a trailing one), empty feature `properties`, empty `layout` objects, or `pixelRatio` when the test doesn't need it
 - Don't inflate render test tolerance to make a failing test pass — investigate the root cause
 - Size render test expected images to the minimum needed (e.g., 32×64, not 128×128)
 

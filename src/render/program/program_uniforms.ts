@@ -5,6 +5,7 @@ import {lineBlendReduceUniforms} from './line_blend_reduce_program';
 import {circleUniforms} from './circle_program';
 import {pieChartUniforms} from './pie_chart_program';
 import {collisionUniforms, collisionCircleUniforms, type CollisionDebugDefinesType} from './collision_program';
+import {placementDebugUniforms} from './placement_debug_program';
 import {debugUniforms} from './debug_program';
 import {clippingMaskUniforms} from './clipping_mask_program';
 import {heatmapUniforms, heatmapTextureUniforms} from './heatmap_program';
@@ -37,6 +38,7 @@ import type {TerrainRasterUniformsType} from '../../terrain/terrain_raster_progr
 
 export type FogDefinesType = 'FOG';
 export type TerrainDepthAccessDefinesType = 'DEPTH_D24' | 'DEPTH_OCCLUSION';
+export const MAX_UBO_SIZE_VEC4 = 'MAX_UBO_SIZE_VEC4';
 
 type GlobalDefinesType =
     | 'DEBUG_WIREFRAME'
@@ -71,7 +73,7 @@ export type DynamicDefinesType =
     | TerrainDepthAccessDefinesType
     | ModelDefinesType
     | BuildingDefinesType
-    | `MAX_UBO_SIZE_VEC4 ${number}u`;
+    | `${typeof MAX_UBO_SIZE_VEC4} ${number}u`;
 
 export const programUniforms = {
     fillExtrusion: fillExtrusionUniforms,
@@ -86,6 +88,7 @@ export const programUniforms = {
     pieChart: pieChartUniforms,
     collisionBox: collisionUniforms,
     collisionCircle: collisionCircleUniforms,
+    placementDebug: placementDebugUniforms,
     debug: debugUniforms,
     clippingMask: clippingMaskUniforms,
     heatmap: heatmapUniforms,

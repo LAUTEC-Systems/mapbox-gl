@@ -13,7 +13,6 @@ setBundleDistribution(isMapboxHTTPCDNURL(import.meta.url) ? 'cdn' : 'other');
 export type * from './source/source_types';
 
 export type {PointLike} from './types/point-like';
-export type {PluginStatus} from './source/rtl_text_plugin';
 export type {Event, ErrorEvent} from './util/evented';
 
 export type {GeoJSONFeature, TargetFeature} from './util/vectortile_to_geojson';
@@ -24,7 +23,7 @@ export type {LngLatLike, LngLatBoundsLike} from './geo/lng_lat';
 
 export type {FeatureSelector} from './style/style';
 export type {StyleImageInterface} from './style/style_image';
-export type {CustomLayerInterface} from './style/style_layer/custom_style_layer';
+export type {CustomLayerInterface, CustomLayerRenderParameters} from './style/style_layer/custom_style_layer';
 export type {CustomSourceInterface} from './source/custom_source';
 export type {CanvasSourceSpecification} from './source/canvas_source';
 export type {TileProvider, TileDataResponse} from './source/tile_provider';
@@ -38,7 +37,7 @@ export type {GeolocateControlOptions} from './ui/control/geolocate_control';
 export type {NavigationControlOptions} from './ui/control/navigation_control';
 export type {FullscreenControlOptions} from './ui/control/fullscreen_control';
 export type {AttributionControlOptions} from './ui/control/attribution_control';
-export type {MapOptions, IControl, ControlPosition} from './ui/map';
+export type {MapOptions, IControl, ControlPosition, ControlOffset, AddControlOptions} from './ui/map';
 export type {FontstackCompositing} from './style/glyph_loader';
 export type {AnimationOptions, CameraOptions, EasingOptions} from './ui/camera';
 
@@ -173,7 +172,6 @@ export {_Point as Point};
 export {default as MercatorCoordinate} from './geo/mercator_coordinate';
 export {Evented} from './util/evented';
 export {FreeCameraOptions} from './ui/free_camera';
-export {setRTLTextPlugin, getRTLTextPluginStatus} from './source/rtl_text_plugin';
 export {setSdkInfo} from './util/mapbox';
 export {addTileProvider} from './source/tile_provider';
 export {prewarm, clearPrewarmedResources} from './util/worker_pool_factory';

@@ -46,21 +46,21 @@ class PieChartBucket implements Bucket {
     overscaling: number;
     layerIds: Array<string>;
     layers: Array<PieChartStyleLayer>;
-    stateDependentLayers: Array<PieChartStyleLayer>;
+    stateDependentLayers!: Array<PieChartStyleLayer>;
     stateDependentLayerIds: Array<string>;
 
     layoutVertexArray: CircleLayoutArray;
-    layoutVertexBuffer: VertexBuffer;
+    layoutVertexBuffer!: VertexBuffer;
     globeExtVertexArray: CircleGlobeExtArray | null | undefined;
     globeExtVertexBuffer: VertexBuffer | null | undefined;
 
     indexArray: TriangleIndexArray;
-    indexBuffer: IndexBuffer;
+    indexBuffer!: IndexBuffer;
 
     hasPattern: boolean;
     programConfigurations: ProgramConfigurationSet<PieChartStyleLayer>;
     segments: SegmentVector;
-    uploaded: boolean;
+    uploaded!: boolean;
     projection: ProjectionSpecification;
 
     worldview: string | undefined;
@@ -102,9 +102,9 @@ class PieChartBucket implements Bucket {
         }
 
         for (const {feature, id, index, sourceLayerIndex} of features) {
-            const needGeometry = this.layers[0]._featureFilter.needGeometry;
+            const needGeometry = this.layers[0]!._featureFilter.needGeometry;
             const evaluationFeature = toEvaluationFeature(feature, needGeometry);
-            if (!this.layers[0]._featureFilter.filter(
+            if (!this.layers[0]!._featureFilter.filter(
                 new EvaluationParameters(this.zoom, {worldview: this.worldview, activeFloors: options.activeFloors}),
                 evaluationFeature, canonical
             )) continue;
@@ -121,7 +121,7 @@ class PieChartBucket implements Bucket {
             };
 
             this.addFeature(bucketFeature, bucketFeature.geometry, index, options.availableImages, canonical, globeProjection, options.brightness, []);
-            options.featureIndex.insert(feature, bucketFeature.geometry, index, sourceLayerIndex, this.index);
+            options.featureIndex.insert(bucketFeature.geometry, index, sourceLayerIndex, this.index);
         }
     }
 
@@ -208,7 +208,7 @@ class PieChartBucket implements Bucket {
 
     private addGlobeExtVertex(pos: {x: number; y: number; z: number}, normal: vec3) {
         const encode = 1 << 14;
-        this.globeExtVertexArray.emplaceBack(
+        this.globeExtVertexArray!.emplaceBack(
             pos.x, pos.y, pos.z,
             normal[0] * encode, normal[1] * encode, normal[2] * encode
         );

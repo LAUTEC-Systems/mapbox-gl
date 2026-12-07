@@ -11,6 +11,7 @@ import posAttributes from '../data/pos_attributes';
 import boundsAttributes from '../data/bounds_attributes';
 import shaders from '../shaders/shaders';
 import Program from './program';
+import {assertRebuildsFromDeviceNeutralKey} from './precompile_programs';
 import {programUniforms} from './program/program_uniforms';
 import Context from '../gl/context';
 import {fogUniformValues} from '../render/fog';
@@ -57,7 +58,10 @@ import {FOG_OPACITY_THRESHOLD} from '../style/fog_helpers';
 import Framebuffer from '../gl/framebuffer';
 import {OcclusionParams} from './occlusion_params';
 import {PerformanceUtils} from '../util/performance';
+import {ListPrecompiler, precompileListFor} from './list_precompiler';
+import {PRECOMPILE_LISTS} from './precompile_lists';
 
+import type {TextureFormat} from './texture';
 import type {FrcCoverageSnapshot} from '../source/frc_coverage_snapshot';
 import type {ElevationCoverageSnapshot} from '../source/elevation_coverage_snapshot';
 import type {FrcCoverageRenderer} from '../../3d-style/render/frc_coverage_renderer';
@@ -67,6 +71,7 @@ import type {PrecipitationRevealParams} from '../precipitation/precipitation_rev
 import type {VignetteParams} from '../precipitation/vignette';
 import type {StarsParams} from './draw_atmosphere';
 import type ImageManager from './image_manager';
+import type {CustomLayerRenderParameters} from '../style/style_layer/custom_style_layer';
 import type IndexBuffer from '../gl/index_buffer';
 import type ModelManager from '../../3d-style/render/model_manager';
 import type {ShadowRenderer} from '../../3d-style/render/shadow_renderer';
@@ -95,13 +100,8 @@ export type DepthPrePass = 'initialize' | 'reset' | 'geometry';
 export type EmissiveMode = 'constant' | 'dual-source-blending' | 'mrt-fallback' | 'mrt-full-rgba';
 export type EmissiveColorPrecision = 'approximate' | 'exact';
 
-export type CanvasCopyInstances = {
-    canvasCopies: WebGLTexture[];
-    timeStamps: number[];
-};
-
 export type CreateProgramParams = {
-    config?: ProgramConfiguration;
+    config?: ProgramConfiguration | null;
     defines?: DynamicDefinesType[];
     overrideFog?: boolean;
     overrideRtt?: boolean;
@@ -109,6 +109,29 @@ export type CreateProgramParams = {
     overrideGlobe?: boolean;
     precompiled?: boolean;
 };
+
+/**
+ * Recording of programs during a load.
+ * @private
+ */
+export type ProgramRecordingDuringLoad = {
+    /** map creation time; the other times are ms from it. */
+    start: number;
+    /** Program cache key, when a draw first asked for it. */
+    firstUse: Map<string, number>;
+    /** When the map fired load */
+    loadTime: number | null;
+    /** zoom when the map fired load. */
+    zoom: number | null;
+    /** When the first frame's render ended. */
+    firstFrameEnd: number | null;
+    /** When the first frame after the first that asks for a new program started. */
+    newProgramFrameStart: number | null;
+};
+
+export function createProgramRecordingDuringLoad(start: number): ProgramRecordingDuringLoad {
+    return {start, firstUse: new Map(), zoom: null, loadTime: null, firstFrameEnd: null, newProgramFrameStart: null};
+}
 
 type WireframeOptions = {
     terrain: boolean;
@@ -123,14 +146,14 @@ type PainterOptions = {
     showQueryGeometry: boolean;
     showTileAABBs: boolean;
     showPadding: boolean;
+    showTimestamps: boolean;
+    showLightDebug: boolean;
+    showModelBounds: boolean;
     rotating: boolean;
     zooming: boolean;
     moving: boolean;
-    gpuTiming: boolean;
-    gpuTimingDeferredRender: boolean;
     fadeDuration: number;
     isInitialLoad: boolean;
-    speedIndexTiming: boolean;
     wireframe: WireframeOptions;
     paintStartTimeStamp: number;
 };
@@ -140,9 +163,6 @@ type TileBoundsBuffers = {
     tileBoundsIndexBuffer: IndexBuffer;
     tileBoundsSegments: SegmentVector;
 };
-
-type GPUTimer = {calls: number; cpuTime: number; query: WebGLQuery};
-type GPUTimers = Record<string, GPUTimer>;
 
 type DrawStyleLayer = (
     painter: Painter,
@@ -155,7 +175,7 @@ type DrawStyleLayer = (
 
 type PrepareStyleLayer = (layer: TypedStyleLayer, sourceCache: SourceCache, painter: Painter) => void;
 
-const draw: Record<CoreStyleLayer['type'], DrawStyleLayer> & Partial<Record<HDStyleLayer['type'] | StandardStyleLayer['type'], DrawStyleLayer>> = {
+const draw = {
     symbol,
     circle,
     'pie-chart': pieChart,
@@ -168,12 +188,17 @@ const draw: Record<CoreStyleLayer['type'], DrawStyleLayer> & Partial<Record<HDSt
     background,
     sky,
     custom,
-};
+} as Record<CoreStyleLayer['type'], DrawStyleLayer> & Partial<Record<HDStyleLayer['type'] | StandardStyleLayer['type'], DrawStyleLayer>>;
 
-const prepare: Partial<Record<CoreStyleLayer['type'] | HDStyleLayer['type'] | StandardStyleLayer['type'], PrepareStyleLayer>> = {
+// Highest stencil ref that the per-frame allocator can give. The stencil buffer has 8 bits. The
+// ground effect passes of the fill-extrusion and building layers use 0xFF and 0xFE as fixed refs,
+// so the allocator must not give these two values. The value 0 means "not written".
+const MAX_STENCIL_ID = 0xFD;
+
+const prepare = {
     line: prepareLine,
     raster: prepareRaster,
-};
+} as Partial<Record<CoreStyleLayer['type'] | HDStyleLayer['type'] | StandardStyleLayer['type'], PrepareStyleLayer>>;
 
 async function setupHD() {
     await prepareHD();
@@ -212,15 +237,14 @@ async function setupStandard(painter?: Painter) {
 class Painter {
     context: Context;
     transform: Transform;
-    _tileTextures: Record<number, Array<Texture>>;
+    _tileTextures: Record<string, Array<Texture>>;
     numSublayers: number;
     depthEpsilon: number;
-    emptyProgramConfiguration: ProgramConfiguration;
+    emptyProgramConfiguration!: ProgramConfiguration;
     width!: number;
     height!: number;
     tileExtentBuffer!: VertexBuffer;
     tileExtentSegments!: SegmentVector;
-    debugBuffer!: VertexBuffer;
     debugIndexBuffer!: IndexBuffer;
     debugSegments!: SegmentVector;
     viewportBuffer!: VertexBuffer;
@@ -228,7 +252,7 @@ class Painter {
     quadTriangleIndexBuffer!: IndexBuffer;
     mercatorBoundsBuffer!: VertexBuffer;
     mercatorBoundsSegments!: SegmentVector;
-    _tileClippingMaskIDs!: Record<number, number>;
+    _tileClippingMaskIDs!: Map<number, number>;
     stencilClearMode!: StencilMode;
     style!: Style;
     options!: PainterOptions;
@@ -252,27 +276,31 @@ class Painter {
     lastPaintStartTimeStamp: number;
     renderPass!: RenderPass;
     currentLayer!: number;
+    _customRenderArgs?: CustomLayerRenderParameters;
+    _customRenderArgsFrameCounter?: number;
     currentStencilSource: string | null | undefined;
     currentShadowCascade!: number;
+    // If true, blended 3D layers draw to the depth buffer only.
+    depthPrepassPhase: boolean;
+    _grouped3DDepthPrepassStart: number;
+    _grouped3DDepthPrepassEnd: number;
+    _grouped3DStencil: StencilMode | null;
     _shadowCullCache: ShadowCullCache | null;
     nextStencilID!: number;
     id!: string;
     _showOverdrawInspector!: boolean;
-    cache!: Record<string, Program<UniformBindings>>;
+    cache: Map<string, Program<UniformBindings>>;
     symbolFadeChange!: number;
-    gpuTimers: GPUTimers;
-    deferredRenderGpuTimeQueries: WebGLQuery[];
+    // This frame's timestamp, reused by the symbol program's GLOBAL_PLACEMENT_FADE uniforms
+    now!: number;
     emptyTexture!: Texture;
     identityMat!: mat4;
     debugOverlayTexture!: Texture;
     debugOverlayCanvas!: HTMLCanvasElement;
     _terrain: ITerrainRenderer | null | undefined;
-    _terrainRendererRetryPending: boolean;
-    _forceTerrainMode: boolean;
+    _terrainRendererRetryPending!: boolean;
+    _forceTerrainMode!: boolean;
     globeSharedBuffers: GlobeSharedBuffers | null | undefined;
-    tileLoaded!: boolean;
-    frameCopies: Array<WebGLTexture>;
-    loadTimeStamps: Array<number>;
     _backgroundTiles: Record<number, Tile>;
     _atmosphere: Atmosphere | null | undefined;
     _rain?: InstanceType<NonNullable<typeof HD.Rain>>;
@@ -288,7 +316,7 @@ class Painter {
     renderDefaultSouthPole: boolean;
     renderElevatedRasterBackface!: boolean;
     _fogVisible: boolean;
-    _cachedTileFogOpacities: Record<number, [number, number]>;
+    _cachedTileFogOpacities: Map<number, [number, number]>;
     _shadowRenderer?: ShadowRenderer;
     _lightsUniforms: UniformValues<LightsUniformsType> | null = null;
     _fogUniforms: UniformValues<FogUniformsType> | null = null;
@@ -317,16 +345,16 @@ class Painter {
         // precipitation
         forceEnablePrecipitation: boolean;
         overrideSnowParams: boolean;
-        snowParamsOverride?: SnowParams;
-        snowRevealParamsOverride?: PrecipitationRevealParams;
-        snowVignetteParamsOverride?: VignetteParams;
+        snowParamsOverride?: SnowParams | null;
+        snowRevealParamsOverride?: PrecipitationRevealParams | null;
+        snowVignetteParamsOverride?: VignetteParams | null;
         overrideRainParams: boolean;
-        rainParamsOverride?: RainParams;
-        rainRevealParamsOverride?: PrecipitationRevealParams;
-        rainVignetteParamsOverride?: VignetteParams;
+        rainParamsOverride?: RainParams | null;
+        rainRevealParamsOverride?: PrecipitationRevealParams | null;
+        rainVignetteParamsOverride?: VignetteParams | null;
         // stars
         overrideStarsParams: boolean;
-        starsParamsOverride?: StarsParams;
+        starsParamsOverride?: StarsParams | null;
         // models
         show3DModelFootprints: boolean;
         showElevationIdDebug: boolean;
@@ -336,15 +364,14 @@ class Painter {
 
     // Depth for occlusion
     // FBO+Underlying texture & empty depth texture
-    depthFBO!: Framebuffer;
-    depthTexture!: Texture;
+    depthFBO: Framebuffer | undefined;
+    depthTexture: Texture | undefined;
     emptyDepthTexture: Texture;
 
     occlusionParams: OcclusionParams;
 
     _clippingActiveLastFrame: boolean;
 
-    scaleFactor: number;
     maxFrontCutoffRawStart: number;
 
     worldview: string;
@@ -353,15 +380,21 @@ class Painter {
     emissiveMode: EmissiveMode;
 
     _forceFullRgbaEmissive: boolean = false;
+    _programRecordingDuringLoad: ProgramRecordingDuringLoad | null = null;
 
-    constructor(gl: WebGL2RenderingContext, contextCreateOptions: ContextOptions, transform: Transform, scaleFactor: number, worldview: string | undefined, emissiveColorPrecision?: EmissiveColorPrecision) {
+    // The list precompiler to create at the end of the first frame.
+    _listPrecompilerToCreate: {framePending: () => boolean} | null = null;
+    // Set at the end of the first frame when the style has a recorded list; cleared when the map is first idle, the
+    // style or projection changes, the context is lost or the map is removed. Drawing takes over the programs it linked.
+    _listPrecompiler: ListPrecompiler | null = null;
+
+    constructor(gl: WebGL2RenderingContext, contextCreateOptions: ContextOptions, transform: Transform, worldview: string | undefined, emissiveColorPrecision?: EmissiveColorPrecision) {
         this.context = new Context(gl, contextCreateOptions);
         this._forceFullRgbaEmissive = emissiveColorPrecision === 'exact';
 
         this.transform = transform;
+        this.cache = new Map();
         this._tileTextures = {};
-        this.frameCopies = [];
-        this.loadTimeStamps = [];
         this.frcCoverageSnapshot = null;
         this.elevationCoverageSnapshot = null;
         this.elevationProvidersReady = undefined;
@@ -429,20 +462,22 @@ class Painter {
         this.numSublayers = SourceCache.maxUnderzooming + SourceCache.maxOverzooming + 1;
         this.depthEpsilon = 1 / Math.pow(2, 16);
 
-        this.deferredRenderGpuTimeQueries = [];
-        this.gpuTimers = {};
         this.frameCounter = 0;
         this.frameTimeDelta = 0;
         this.lastPaintStartTimeStamp = 0;
         this._shadowCullCache = null;
         this._backgroundTiles = {};
+        this.depthPrepassPhase = false;
+        this._grouped3DDepthPrepassStart = -1;
+        this._grouped3DDepthPrepassEnd = -1;
+        this._grouped3DStencil = null;
 
         this.conflationActive = false;
         this.replacementSource = new ReplacementSource();
         this.longestCutoffRange = 0.0;
         this.minCutoffZoom = 0.0;
         this._fogVisible = false;
-        this._cachedTileFogOpacities = {};
+        this._cachedTileFogOpacities = new Map();
 
         this._wireframeDebugCache = new WireframeDebugCache();
         this.renderDefaultNorthPole = true;
@@ -454,10 +489,9 @@ class Painter {
 
         this._clippingActiveLastFrame = false;
 
-        this.scaleFactor = scaleFactor;
         this.maxFrontCutoffRawStart = 0;
 
-        this.worldview = worldview;
+        this.worldview = worldview!;
 
         this._forceEmissiveMode = false;
         this.emissiveMode = 'constant';
@@ -560,7 +594,7 @@ class Painter {
 
         if (this.style) {
             for (const layerId of this.style.order) {
-                this.style._mergedLayers[layerId].resize();
+                this.style._mergedLayers[layerId]!.resize();
             }
         }
     }
@@ -576,12 +610,6 @@ class Painter {
         this.tileExtentBuffer = context.createVertexBuffer(tileExtentArray, posAttributes.members);
         this.tileExtentSegments = SegmentVector.simpleSegment(0, 0, 4, 2);
 
-        const debugArray = new PosArray();
-        debugArray.emplaceBack(0, 0);
-        debugArray.emplaceBack(EXTENT, 0);
-        debugArray.emplaceBack(0, EXTENT);
-        debugArray.emplaceBack(EXTENT, EXTENT);
-        this.debugBuffer = context.createVertexBuffer(debugArray, posAttributes.members);
         this.debugSegments = SegmentVector.simpleSegment(0, 0, 4, 5);
 
         const viewportArray = new PosArray();
@@ -616,7 +644,6 @@ class Painter {
 
         const gl = this.context.gl;
         this.stencilClearMode = new StencilMode({func: gl.ALWAYS, mask: 0}, 0x0, 0xFF, gl.ZERO, gl.ZERO, gl.ZERO);
-        this.loadTimeStamps.push(performance.now());
     }
 
     getMercatorTileBoundsBuffers(): TileBoundsBuffers {
@@ -649,7 +676,8 @@ class Painter {
 
         this.nextStencilID = 1;
         this.currentStencilSource = undefined;
-        this._tileClippingMaskIDs = {};
+        this._tileClippingMaskIDs = new Map();
+        this._grouped3DStencil = null;
 
         // As a temporary workaround for https://github.com/mapbox/mapbox-gl-js/issues/5490,
         // pending an upstream fix, we draw a fullscreen stencil=0 clipping mask here,
@@ -665,12 +693,12 @@ class Painter {
     resetStencilClippingMasks() {
         if (!this.terrain) {
             this.currentStencilSource = undefined;
-            this._tileClippingMaskIDs = {};
+            this._tileClippingMaskIDs = new Map();
         }
     }
 
     _renderTileClippingMasks(layer: TypedStyleLayer, sourceCache?: SourceCache, tileIDs?: Array<OverscaledTileID>) {
-        if (!sourceCache || this.currentStencilSource === sourceCache.id || !layer.isTileClipped() || !tileIDs || tileIDs.length === 0) {
+        if (!sourceCache || this.currentStencilSource === sourceCache.id || !this.isLayerTileClipped(layer) || !tileIDs || tileIDs.length === 0) {
             return;
         }
 
@@ -678,7 +706,7 @@ class Painter {
             let dirtyStencilClippingMasks = false;
             // Equivalent tile set is already rendered in stencil
             for (const coord of tileIDs) {
-                if (this._tileClippingMaskIDs[coord.key] === undefined) {
+                if (!this._tileClippingMaskIDs.has(coord.key)) {
                     dirtyStencilClippingMasks = true;
                     break;
                 }
@@ -693,7 +721,7 @@ class Painter {
         const context = this.context;
         const gl = context.gl;
 
-        if (this.nextStencilID + tileIDs.length > 256) {
+        if (this.nextStencilID + tileIDs.length - 1 > MAX_STENCIL_ID) {
             // we'll run out of fresh IDs so we need to clear and start from scratch
             this.clearStencil();
         }
@@ -703,11 +731,12 @@ class Painter {
 
         const program = this.getOrCreateProgram('clippingMask');
 
-        this._tileClippingMaskIDs = {};
+        this._tileClippingMaskIDs = new Map();
 
         for (const tileID of tileIDs) {
             const tile = sourceCache.getTile(tileID);
-            const id = this._tileClippingMaskIDs[tileID.key] = this.nextStencilID++;
+            const id = this.nextStencilID++;
+            this._tileClippingMaskIDs.set(tileID.key, id);
             const {tileBoundsBuffer, tileBoundsIndexBuffer, tileBoundsSegments} = this.getTileBoundsBuffers(tile);
 
             program.draw(this, gl.TRIANGLES, DepthMode.disabled,
@@ -722,7 +751,7 @@ class Painter {
     stencilModeFor3D(): StencilMode {
         this.currentStencilSource = undefined;
 
-        if (this.nextStencilID + 1 > 256) {
+        if (this.nextStencilID > MAX_STENCIL_ID) {
             this.clearStencil();
         }
 
@@ -731,11 +760,102 @@ class Painter {
         return new StencilMode({func: gl.NOTEQUAL, mask: 0xFF}, id, 0xFF, gl.KEEP, gl.KEEP, gl.REPLACE);
     }
 
+    /**
+     * A blended 3D layer draws depth first and color second, so that only the closest surface
+     * blends. If each layer does this alone, two adjacent layers on the same buildings blend the
+     * same pixel two times. The result is more opaque than the opacity of each layer.
+     *
+     * This method starts a group at `this.currentLayer`, if two or more such layers follow each
+     * other. All layers in the group draw depth first. The caller then draws them again as usual,
+     * and each layer skips its own depth pass and uses the stencil id of the group.
+     *
+     * The layers in a group must follow each other. If a layer that draws color is between them,
+     * the 3D geometry of a later layer hides it.
+     *
+     * @private
+     */
+    _beginGrouped3DDepthPrepass(
+        orderedLayers: Array<TypedStyleLayer>,
+        coordsForLayer: (layer: TypedStyleLayer, sourceCache?: SourceCache) => Array<OverscaledTileID> | null | undefined,
+    ) {
+        const start = this.currentLayer;
+        if (!orderedLayers[start]!.hasBlended3DDepthPrepass()) return;
+
+        const groupTypes: string[] = [];
+        let end = start;
+        for (let i = start; i < orderedLayers.length; i++) {
+            const layer = orderedLayers[i]!;
+            if (layer.isHidden(this.transform.zoom)) continue;
+            if (!layer.hasBlended3DDepthPrepass() || groupTypes.includes(layer.type)) break;
+            groupTypes.push(layer.type);
+            end = i + 1;
+        }
+        if (groupTypes.length < 2) return;
+
+        this._grouped3DDepthPrepassStart = start;
+        this._grouped3DDepthPrepassEnd = end;
+        this._grouped3DStencil = null;
+
+        this.depthPrepassPhase = true;
+        for (this.currentLayer = start; this.currentLayer < end; this.currentLayer++) {
+            const layer = orderedLayers[this.currentLayer]!;
+            const sourceCache = this.style.getLayerSourceCache(layer);
+            this.renderLayer(this, sourceCache, layer, coordsForLayer(layer, sourceCache)!);
+        }
+        this.depthPrepassPhase = false;
+        this.currentLayer = start;
+    }
+
+    /**
+     * True if a grouped depth prepass wrote the depth of `layerIndex`. The layer must then skip
+     * its own depth pass.
+     *
+     * @private
+     */
+    hasGrouped3DDepthPrepass(layerIndex: number): boolean {
+        return layerIndex >= this._grouped3DDepthPrepassStart && layerIndex < this._grouped3DDepthPrepassEnd;
+    }
+
+    /**
+     * Stencil mode for the color pass of a blended 3D layer. All layers in a group share one
+     * stencil id. Coincident surfaces in two different layers thus blend one time only, and the
+     * first layer in style order wins. A layer outside a group gets its own id.
+     *
+     * @private
+     */
+    stencilModeFor3DGroup(layerIndex: number): StencilMode {
+        if (!this.hasGrouped3DDepthPrepass(layerIndex)) {
+            return this.stencilModeFor3D();
+        }
+        if (!this._grouped3DStencil) {
+            this._grouped3DStencil = this.stencilModeFor3D();
+        }
+        // stencilModeFor3D() invalidates the tile clipping masks. Do the same for the shared id.
+        this.currentStencilSource = undefined;
+        return this._grouped3DStencil;
+    }
+
+    /**
+     * Whether the tiles of `layer` are drawn with `stencilModeForClipping`.
+     * Raster and hillshade tiles are drawn on meshes that overlap their neighbors slightly to hide seams.
+     * Where the projection reprojects tiles, they are clipped to their tile bounds in the translucent pass,
+     * so that no pixel is drawn by two tiles of the same zoom.
+     *
+     * @private
+     */
+    isLayerTileClipped(layer: TypedStyleLayer): boolean {
+        if (layer.isTileClipped()) return true;
+        return this.renderPass === 'translucent' &&
+            this.transform.projection.isReprojectedInTileSpace &&
+            (layer.type === 'raster' || layer.type === 'hillshade');
+    }
+
     stencilModeForClipping(tileID: OverscaledTileID): Readonly<StencilMode> {
         if (this.terrain) return this.terrain.stencilModeForRTTOverlap(tileID);
         const gl = this.context.gl;
-        assert(this._tileClippingMaskIDs[tileID.key] != null);
-        return new StencilMode({func: gl.EQUAL, mask: 0xFF}, this._tileClippingMaskIDs[tileID.key], 0x00, gl.KEEP, gl.KEEP, gl.REPLACE);
+        const id = this._tileClippingMaskIDs.get(tileID.key);
+        assert(id != null);
+        return new StencilMode({func: gl.EQUAL, mask: 0xFF}, id, 0x00, gl.KEEP, gl.KEEP, gl.REPLACE);
     }
 
     /*
@@ -748,20 +868,20 @@ class Painter {
      *
      * Returns [StencilMode for tile overscaleZ map, sortedCoords].
      */
-    stencilConfigForOverlap(tileIDs: Array<OverscaledTileID>): [{
+    // `refLimit` is the exclusive upper bound for the allocated refs; see `STENCIL_MASK_BIT`.
+    stencilConfigForOverlap(tileIDs: Array<OverscaledTileID>, refLimit: number = MAX_STENCIL_ID + 1): [{
         [_: number]: Readonly<StencilMode>;
     }, Array<OverscaledTileID>] {
         const gl = this.context.gl;
         const coords = tileIDs.sort((a, b) => b.overscaledZ - a.overscaledZ);
-        const minTileZ = coords.at(-1).overscaledZ;
-        const stencilValues = coords[0].overscaledZ - minTileZ + 1;
+        const minTileZ = coords.at(-1)!.overscaledZ;
+        const stencilValues = coords[0]!.overscaledZ - minTileZ + 1;
         if (stencilValues > 1) {
             this.currentStencilSource = undefined;
-            if (this.nextStencilID + stencilValues > 256) {
+            if (this.nextStencilID + stencilValues > refLimit) {
                 this.clearStencil();
             }
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const zToStencilMode: Record<string, any> = {};
+            const zToStencilMode: Record<number, Readonly<StencilMode>> = {};
             for (let i = 0; i < stencilValues; i++) {
                 zToStencilMode[i + minTileZ] = new StencilMode({func: gl.GEQUAL, mask: 0xFF}, i + this.nextStencilID, 0xFF, gl.KEEP, gl.KEEP, gl.REPLACE);
             }
@@ -792,7 +912,7 @@ class Painter {
         return this.emissiveMode === 'mrt-fallback' || this.emissiveMode === 'mrt-full-rgba';
     }
 
-    colorModeForDrapableLayerRenderPass(emissiveStrengthForDrapedLayers?: number): Readonly<ColorMode> {
+    colorModeForDrapableLayerRenderPass(emissiveStrengthForDrapedLayers?: number | null): Readonly<ColorMode> {
         const deferredDrapingEnabled = () => {
             return this.style && this.style.enable3dLights() && (this._terrain ? this._terrain.renderingToTexture : false);
         };
@@ -804,7 +924,7 @@ class Painter {
                 return new ColorMode([gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.CONSTANT_ALPHA, gl.ONE_MINUS_SRC_ALPHA], new Color(0, 0, 0, emissiveStrengthForDrapedLayers ?? 0.0), [true, true, true, true]);
             } else if (this.emissiveMode === 'dual-source-blending') {
                 const extBlendFuncExtended = this.context.extBlendFuncExtended;
-                return new ColorMode([gl.ONE, gl.ONE_MINUS_SRC_ALPHA, extBlendFuncExtended.SRC1_ALPHA_WEBGL, gl.ONE_MINUS_SRC_ALPHA], Color.transparent, [true, true, true, true]);
+                return new ColorMode([gl.ONE, gl.ONE_MINUS_SRC_ALPHA, extBlendFuncExtended!.SRC1_ALPHA_WEBGL, gl.ONE_MINUS_SRC_ALPHA], Color.transparent, [true, true, true, true]);
             } else {
                 // Fallback to using a secondary render target for emissive strength values. Normal color mode is used for this.
                 return this.colorModeForRenderPass();
@@ -871,7 +991,7 @@ class Painter {
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
             gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.depthFBO.framebuffer);
             gl.blitFramebuffer(0, 0, depthWidth, depthHeight, 0, 0, depthWidth, depthHeight, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, this.context.bindFramebuffer.current);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.context.bindFramebuffer.current!);
         }
     }
 
@@ -886,7 +1006,7 @@ class Painter {
         this.lastPaintStartTimeStamp = options.paintStartTimeStamp;
 
         Debug.run(() => {
-            this.updateAverageFPS();
+            this.updateAverageFPS!();
         });
 
         // Update debug cache, i.e. clear all unused buffers
@@ -931,7 +1051,7 @@ class Painter {
                 // eslint-disable-next-line no-warning-comments
                 // TODO: use Set for enabledLayers
                 renderableLayers = renderableLayers.filter((id) => {
-                    const layer = layers[id];
+                    const layer = layers[id]!;
                     if (layer.type in this._debugParams.enabledLayers) {
                         return this._debugParams.enabledLayers[layer.type];
                     }
@@ -951,7 +1071,7 @@ class Painter {
         let conflationActiveThisFrame = false;
 
         for (const id of layerIds) {
-            const layer = layers[id];
+            const layer = layers[id]!;
             if (layer.visibility === 'none') continue;
             if (layer.type === 'circle') {
                 layersRequireTerrainDepth = true;
@@ -969,19 +1089,22 @@ class Painter {
 
         this.updateEmissiveMode();
 
-        let orderedLayers = layerIds.map(id => layers[id]);
+        let orderedLayers = layerIds.map(id => layers[id]!);
         const sourceCaches = this.style._mergedSourceCaches;
 
         this.imageManager = style.imageManager;
         this.modelManager = style.modelManager;
 
-        this.symbolFadeChange = style.placement.symbolFadeChange(browser.now());
+        this.now = browser.now();
+        // style.placement can be undefined while static placement mode is deferring
+        // placement until every source has finished loading (see Map#_staticMode).
+        this.symbolFadeChange = style.placement ? style.placement.symbolFadeChange(this.now) : 1;
 
         this.imageManager.beginFrame();
 
-        const prepareStartTime = PerformanceUtils.now();
+        const prepareStartTime = this._sectionStartTime();
         for (const id in sourceCaches) {
-            const sourceCache = sourceCaches[id];
+            const sourceCache = sourceCaches[id]!;
             if (sourceCache.used) {
                 const sourceCachePrepareStartTime = PerformanceUtils.now();
                 sourceCache.prepare(this.context);
@@ -993,6 +1116,7 @@ class Painter {
             }
         }
         PerformanceUtils.measureLowOverhead(PerformanceUtils.GROUP_RENDERING, 'sourceCaches: prepare', prepareStartTime, undefined);
+        this.context.performanceStatistics?.recordGroup('upload', prepareStartTime);
 
         let clippingActiveThisFrame = false;
         for (const layer of orderedLayers) {
@@ -1020,7 +1144,7 @@ class Painter {
         } = {};
 
         for (const id in sourceCaches) {
-            const sourceCache = sourceCaches[id];
+            const sourceCache = sourceCaches[id]!;
             coordsAscending[id] = sourceCache.getVisibleCoordinates();
             coordsDescending[id] = coordsAscending[id].slice().reverse();
             coordsDescendingSymbol[id] = sourceCache.getVisibleCoordinates(true).reverse();
@@ -1056,7 +1180,7 @@ class Painter {
                 // on visible tiles where potential overlap might occur between features of different layers.
                 const conflationSources: Array<{layer: string; cache: SourceCache; order: number; clipMask: number; clipScope: string[]}> = [];
                 for (let i = 0; i < conflationLayersInStyle.length; i++) {
-                    const layer = conflationLayersInStyle[i];
+                    const layer = conflationLayersInStyle[i]!;
                     const layerIdx = conflationLayerIndicesInStyle[i];
                     const sourceCache = this.style.getLayerSourceCache(layer);
 
@@ -1078,7 +1202,7 @@ class Painter {
                         // Therefore to keep the existing behaviour for landmarks we set the order to ReplacementOrderLandmark.
                         // This order is later used by fill-extrusion and instanced tree's rendering code to know
                         // how to deal with landmarks.
-                            order = layerIdx;
+                            order = layerIdx!;
                             if (layer.isHidden(this.transform.zoom)) {
                                 addToSources = false;
                             } else {
@@ -1127,7 +1251,7 @@ class Painter {
         this._lastOcclusionLayer = -1;
         this.layersWithOcclusionOpacity = [];
         for (let i = 0; i < orderedLayers.length; i++) {
-            const layer = orderedLayers[i];
+            const layer = orderedLayers[i]!;
             if (layer.visibility === 'none') continue;
             const cutoffRange = layer.cutoffRange();
             this.longestCutoffRange = Math.max(cutoffRange, this.longestCutoffRange);
@@ -1161,7 +1285,7 @@ class Painter {
             this._fogVisible = false;
         }
 
-        this._cachedTileFogOpacities = {};
+        this._cachedTileFogOpacities.clear();
 
         if (this.terrain) {
             this.terrain.updateTileBinding(coordsDescendingSymbol);
@@ -1171,7 +1295,7 @@ class Painter {
 
             // Calling updateTileBinding() has possibly changed drape first layer order.
             layerIds = getLayerIds();
-            orderedLayers = layerIds.map(id => layers[id]);
+            orderedLayers = layerIds.map(id => layers[id]!);
         }
 
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
@@ -1182,7 +1306,7 @@ class Painter {
             shadowRenderer.updateShadowParameters(this.transform, this.style.directionalLight, coordsShadowCasters);
 
             for (const id in sourceCaches) {
-                for (const coord of coordsAscending[id]) {
+                for (const coord of coordsAscending[id]!) {
                     let tileHeight = {min: 0, max: 0};
                     if (this.terrain) {
                         tileHeight = this.terrain.getMinMaxForTile(coord) || tileHeight;
@@ -1259,10 +1383,8 @@ class Painter {
                 this.buildingTileBorderManager = new HD.BuildingTileBorderManager();
             }
             if (this.buildingTileBorderManager) {
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
                 const buildingLayerSourceCache = this.style.getLayerSourceCache(buildingLayer);
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
-                this.buildingTileBorderManager.updateBorders(buildingLayerSourceCache, buildingLayer);
+                this.buildingTileBorderManager.updateBorders(buildingLayerSourceCache!, buildingLayer);
             }
         }
 
@@ -1289,10 +1411,11 @@ class Painter {
 
         // Shadow pass ==================================================
         if (this._shadowRenderer) {
-            const shadowPassStartTime = PerformanceUtils.now();
+            const shadowPassStartTime = this._sectionStartTime();
             this.renderPass = 'shadow';
             this._shadowRenderer.drawShadowPass(this.style, coordsShadowCasters);
             PerformanceUtils.measureLowOverhead(PerformanceUtils.GROUP_RENDERING, 'Shadow Pass', shadowPassStartTime);
+            this.context.performanceStatistics?.recordGroup('shadowmap', shadowPassStartTime);
         }
 
         // Rebind the main framebuffer now that all offscreen layers have been rendered:
@@ -1338,14 +1461,14 @@ class Painter {
         // Opaque pass ===============================================
         // Draw opaque layers top-to-bottom first.
         this.renderPass = 'opaque';
-        const opaquePassStartTime = PerformanceUtils.now();
+        const opaquePassStartTime = this._sectionStartTime();
         if (this.style.fog && this.transform.projection.supportsFog && this._atmosphere && !this._showOverdrawInspector && shouldRenderAtmosphere) {
             this._atmosphere.drawStars(this, this.style.fog);
         }
 
         if (!this.terrain) {
             for (this.currentLayer = layerIds.length - 1; this.currentLayer >= 0; this.currentLayer--) {
-                const layer = orderedLayers[this.currentLayer];
+                const layer = orderedLayers[this.currentLayer]!;
                 const sourceCache = style.getLayerSourceCache(layer);
                 if (layer.isSky()) continue;
                 const coords = sourceCache ? (layer.is3D(drapingEnabled) ? coordsSortedByDistance : coordsDescending)[sourceCache.id] : undefined;
@@ -1358,6 +1481,7 @@ class Painter {
             this._atmosphere.drawAtmosphereGlow(this, this.style.fog);
         }
         PerformanceUtils.measureLowOverhead(PerformanceUtils.GROUP_RENDERING, 'Opaque Pass', opaquePassStartTime);
+        this.context.performanceStatistics?.recordGroup('opaque', opaquePassStartTime);
 
         // Sky pass ======================================================
         // Draw all sky layers bottom to top.
@@ -1367,7 +1491,7 @@ class Painter {
         const drawSkyOnGlobe = !this._atmosphere || globeToMercatorTransition(this.transform.zoom) > 0.0;
         if (drawSkyOnGlobe && (this.transform.projection.name === 'globe' || this.transform.isHorizonVisible())) {
             for (this.currentLayer = 0; this.currentLayer < layerIds.length; this.currentLayer++) {
-                const layer = orderedLayers[this.currentLayer];
+                const layer = orderedLayers[this.currentLayer]!;
                 const sourceCache = style.getLayerSourceCache(layer);
                 if (!layer.isSky()) continue;
                 const coords = sourceCache ? coordsDescending[sourceCache.id] : undefined;
@@ -1379,7 +1503,7 @@ class Painter {
         // Translucent pass ===============================================
         // Draw all other layers bottom-to-top.
         this.renderPass = 'translucent';
-        const translucentPassStartTime = PerformanceUtils.now();
+        const translucentPassStartTime = this._sectionStartTime();
         function coordsForTranslucentLayer(layer: TypedStyleLayer, sourceCache?: SourceCache) {
             // For symbol layers in the translucent pass, we add extra tiles to the renderable set
             // for cross-tile symbol fading. Symbol layers don't use tile clipping, so no need to render
@@ -1401,10 +1525,10 @@ class Painter {
             this.renderElevatedRasterBackface = true;
             this.currentLayer = 0;
             while (this.currentLayer < layerIds.length) {
-                const layer = orderedLayers[this.currentLayer];
+                const layer = orderedLayers[this.currentLayer]!;
                 if (layer.type === "raster" || layer.type === "raster-particle") {
                     const sourceCache = style.getLayerSourceCache(layer);
-                    this.renderLayer(this, sourceCache, layer, coordsForTranslucentLayer(layer, sourceCache));
+                    this.renderLayer(this, sourceCache, layer, coordsForTranslucentLayer(layer, sourceCache)!);
                 }
                 ++this.currentLayer;
             }
@@ -1413,6 +1537,10 @@ class Painter {
 
         this.currentLayer = 0;
         this.firstLightBeamLayer = Number.MAX_SAFE_INTEGER;
+        this.depthPrepassPhase = false;
+        this._grouped3DDepthPrepassStart = -1;
+        this._grouped3DDepthPrepassEnd = -1;
+        this._grouped3DStencil = null;
 
         const groundShadowLayerIndex = shadowRenderer ? shadowRenderer.getGroundShadowLayerIndex() : -1;
 
@@ -1421,7 +1549,7 @@ class Painter {
         let last3DLayerIdx = -1;
 
         for (let i = 0; i < layerIds.length; ++i) {
-            const layer = orderedLayers[i];
+            const layer = orderedLayers[i]!;
             if (layer.isHidden(this.transform.zoom)) {
                 continue;
             }
@@ -1439,7 +1567,7 @@ class Painter {
         let depthPrepassRendered = false;
 
         while (this.currentLayer < layerIds.length) {
-            const layer = orderedLayers[this.currentLayer];
+            const layer = orderedLayers[this.currentLayer]!;
             const sourceCache = style.getLayerSourceCache(layer);
 
             // Nothing to draw in translucent pass for sky layers, advance
@@ -1472,9 +1600,9 @@ class Painter {
                 const renderDepthSubpass = (pass: DepthPrePass) => {
                     for (this.currentLayer = 0; this.currentLayer < orderedLayers.length; this.currentLayer++) {
                         const depthPassLayer = orderedLayers[this.currentLayer];
-                        if (depthPassLayer.type === 'fill' && HD.drawDepthPrepass) {
+                        if (depthPassLayer!.type === 'fill' && HD.drawDepthPrepass) {
                             const sourceCache = this.style.getLayerSourceCache(depthPassLayer);
-                            HD.drawDepthPrepass(this, sourceCache, depthPassLayer, coordsForTranslucentLayer(depthPassLayer, sourceCache), pass);
+                            HD.drawDepthPrepass(this, sourceCache, depthPassLayer, coordsForTranslucentLayer(depthPassLayer, sourceCache)!, pass);
                         }
                     }
                 };
@@ -1498,10 +1626,14 @@ class Painter {
                 this.blitDepth();
             }
 
+            if (!drapingEnabled && this._grouped3DDepthPrepassEnd <= this.currentLayer) {
+                this._beginGrouped3DDepthPrepass(orderedLayers, coordsForTranslucentLayer);
+            }
+
             if (!this.terrain) {
                 this._renderTileClippingMasks(layer, sourceCache, sourceCache ? coordsAscending[sourceCache.id] : undefined);
             }
-            this.renderLayer(this, sourceCache, layer, coordsForTranslucentLayer(layer, sourceCache));
+            this.renderLayer(this, sourceCache, layer, coordsForTranslucentLayer(layer, sourceCache)!);
 
             // Render ground shadows after the last shadow caster layer
             if (!this.terrain && shadowRenderer && this.currentLayer === groundShadowLayerIndex) {
@@ -1512,9 +1644,9 @@ class Painter {
                     const saveCurrentLayer = this.currentLayer;
                     for (this.currentLayer = 0; this.currentLayer < orderedLayers.length; this.currentLayer++) {
                         const maskLayer = orderedLayers[this.currentLayer];
-                        if (maskLayer.type === 'fill' && HD.drawGroundShadowMask) {
+                        if (maskLayer!.type === 'fill' && HD.drawGroundShadowMask) {
                             const sourceCache = this.style.getLayerSourceCache(maskLayer);
-                            HD.drawGroundShadowMask(this, sourceCache, maskLayer, coordsForTranslucentLayer(maskLayer, sourceCache));
+                            HD.drawGroundShadowMask(this, sourceCache, maskLayer, coordsForTranslucentLayer(maskLayer, sourceCache)!);
                         }
                     }
                     this.currentLayer = saveCurrentLayer;
@@ -1525,7 +1657,7 @@ class Painter {
                     const saveCurrentLayer = this.currentLayer;
                     this.renderPass = 'light-beam';
                     for (this.currentLayer = this.firstLightBeamLayer; this.currentLayer <= saveCurrentLayer; this.currentLayer++) {
-                        const layer = orderedLayers[this.currentLayer];
+                        const layer = orderedLayers[this.currentLayer]!;
                         if (!layer.hasLightBeamPass()) continue;
 
                         const sourceCache = style.getLayerSourceCache(layer);
@@ -1543,7 +1675,7 @@ class Painter {
                 this.depthOcclusion = true;
                 for (const current of this.layersWithOcclusionOpacity) {
                     this.currentLayer = current;
-                    const layer = orderedLayers[this.currentLayer];
+                    const layer = orderedLayers[this.currentLayer]!;
                     const sourceCache = style.getLayerSourceCache(layer);
                     const coords = sourceCache ? coordsDescending[sourceCache.id] : undefined;
                     if (!this.terrain) {
@@ -1572,33 +1704,31 @@ class Painter {
             this._rain.draw(this);
         }
         PerformanceUtils.measureLowOverhead(PerformanceUtils.GROUP_RENDERING, 'Translucent Pass', translucentPassStartTime);
+        this.context.performanceStatistics?.recordGroup('translucent', translucentPassStartTime);
 
-        if (this.options.showTileBoundaries || this.options.showQueryGeometry || this.options.showTileAABBs) {
+        const showTileLabels = this.options.showTimestamps || this.options.showLightDebug;
+        if (this.options.showTileBoundaries || showTileLabels || this.options.showQueryGeometry || this.options.showTileAABBs) {
             // Use source with highest maxzoom
-            let selectedSource = null;
+            let selectedSource = null as SourceCache | null;
             orderedLayers.forEach((layer) => {
                 const sourceCache = style.getLayerSourceCache(layer);
                 if (sourceCache && !layer.isHidden(this.transform.zoom) && sourceCache.getVisibleCoordinates().length) {
-                    // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access
                     if (!selectedSource || (selectedSource.getSource().maxzoom < sourceCache.getSource().maxzoom)) {
                         selectedSource = sourceCache;
                     }
                 }
             });
             if (selectedSource) {
-                if (this.options.showTileBoundaries && DebugModule.drawDebug) {
-                    // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access
-                    DebugModule.drawDebug(this, selectedSource, selectedSource.getVisibleCoordinates(), Color.red, false, this.options.showParseStatus);
+                if ((this.options.showTileBoundaries || showTileLabels) && DebugModule.drawDebug) {
+                    DebugModule.drawDebug(this, selectedSource, selectedSource.getVisibleCoordinates(), Color.red, false, this.options.showTileBoundaries);
                 }
 
                 Debug.run(() => {
                     if (!selectedSource) return;
                     if (this.options.showQueryGeometry && DebugModule.drawDebugQueryGeometry) {
-                        // eslint-disable-next-line @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access
                         DebugModule.drawDebugQueryGeometry(this, selectedSource, selectedSource.getVisibleCoordinates());
                     }
                     if (this.options.showTileAABBs) {
-                        // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access
                         Debug.drawAabbs(this, selectedSource, selectedSource.getVisibleCoordinates());
                     }
                 });
@@ -1607,7 +1737,7 @@ class Painter {
 
         Debug.run(() => {
             if (this.terrain && this._debugParams.showTerrainProxyTiles && DebugModule.drawDebug) {
-                DebugModule.drawDebug(this, this.terrain.proxySourceCache, this.terrain.proxyCoords, new Color(1.0, 0.8, 0.1, 1.0), true, this.options.showParseStatus);
+                DebugModule.drawDebug(this, this.terrain.proxySourceCache, this.terrain.proxyCoords, new Color(1.0, 0.8, 0.1, 1.0), true);
             }
         });
 
@@ -1615,37 +1745,32 @@ class Painter {
             DebugModule.drawDebugPadding(this);
         }
 
+        if (DebugModule.drawPlacementDebug) {
+            DebugModule.drawPlacementDebug(this);
+        }
+
         // Set defaults for most GL values so that anyone using the state after the render
         // encounters more expected values.
         this.context.setDefault();
         this.frameCounter = (this.frameCounter + 1) % Number.MAX_SAFE_INTEGER;
-
-        if (this.tileLoaded && this.options.speedIndexTiming) {
-            this.loadTimeStamps.push(performance.now());
-            this.saveCanvasCopy();
-        }
 
         if (!conflationActiveThisFrame) {
             this.conflationActive = false;
         }
 
         PerformanceUtils.measureLowOverhead(PerformanceUtils.GROUP_RENDERING, 'Painter.render', renderStartTime);
+        this._updateListPrecompiler(style.globalId);
     }
 
     prepareLayer(layer: TypedStyleLayer) {
-        this.gpuTimingStart(layer);
-
         const {unsupportedLayers} = this.transform.projection;
         const isLayerSupported = unsupportedLayers ? !unsupportedLayers.includes(layer.type) : true;
         const isCustomLayerWithTerrain = this.terrain && layer.type === 'custom';
 
-        if (prepare[layer.type] && (isLayerSupported || isCustomLayerWithTerrain)) {
+        if (prepare[layer.type as keyof typeof prepare] && (isLayerSupported || isCustomLayerWithTerrain)) {
             const sourceCache = this.style.getLayerSourceCache(layer);
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-call
-            prepare[layer.type](layer, sourceCache, this);
+            prepare[layer.type as keyof typeof prepare]!(layer, sourceCache!, this);
         }
-
-        this.gpuTimingEnd();
     }
 
     renderLayer(painter: Painter, sourceCache: SourceCache | undefined, layer: TypedStyleLayer, coords?: Array<OverscaledTileID>) {
@@ -1654,103 +1779,28 @@ class Painter {
 
         this.id = layer.id;
 
-        const startTime = PerformanceUtils.now();
-        this.gpuTimingStart(layer);
+        const startTime = this._sectionStartTime();
         if ((!painter.transform.projection.unsupportedLayers || !painter.transform.projection.unsupportedLayers.includes(layer.type) ||
             (painter.terrain && layer.type === 'custom')) && layer.type !== 'clip' && layer.type !== 'slot' && layer.type !== 'placement-group' && draw[layer.type]) {
-            draw[layer.type](painter, sourceCache, layer, coords, this.style.placement.variableOffsets, this.options.isInitialLoad);
+            draw[layer.type]!(painter, sourceCache!, layer, coords!, this.style.placement ? this.style.placement.variableOffsets : {}, this.options.isInitialLoad);
         }
-        if (!draw[layer.type]) {
+        if (!draw[layer.type as keyof typeof draw]) {
             // Trigger lazy module loads so drawing will be possible once they load.
             // eslint-disable-next-line @typescript-eslint/no-floating-promises
             if (layer.mayUse('HD')) setupHD();
             // eslint-disable-next-line @typescript-eslint/no-floating-promises
             if (layer.mayUse('Standard')) setupStandard(painter);
         }
-        this.gpuTimingEnd();
         PerformanceUtils.measureLowOverhead(PerformanceUtils.GROUP_RENDERING_DETAILED, `renderLayer: ${layer.type.toString()}`, startTime, undefined);
+        this.context.performanceStatistics?.recordLayer(layer.id, startTime);
     }
 
-    gpuTimingStart(layer: TypedStyleLayer) {
-        if (!this.options.gpuTiming) return;
-        const ext = this.context.extTimerQuery;
-        const gl = this.context.gl;
-        // This tries to time the draw call itself, but note that the cost for drawing a layer
-        // may be dominated by the cost of uploading vertices to the GPU.
-        // To instrument that, we'd need to pass the layerTimers object down into the bucket
-        // uploading logic.
-        let layerTimer = this.gpuTimers[layer.id];
-        if (!layerTimer) {
-            layerTimer = this.gpuTimers[layer.id] = {
-                calls: 0,
-                cpuTime: 0,
-                query: gl.createQuery()
-            };
-        }
-        layerTimer.calls++;
-        gl.beginQuery(ext.TIME_ELAPSED_EXT, layerTimer.query);
-    }
-
-    gpuTimingDeferredRenderStart() {
-        if (this.options.gpuTimingDeferredRender) {
-            const ext = this.context.extTimerQuery;
-            const gl = this.context.gl;
-            const query = gl.createQuery();
-            this.deferredRenderGpuTimeQueries.push(query);
-            gl.beginQuery(ext.TIME_ELAPSED_EXT, query);
-        }
-    }
-
-    gpuTimingDeferredRenderEnd() {
-        if (!this.options.gpuTimingDeferredRender) return;
-        const ext = this.context.extTimerQuery;
-        const gl = this.context.gl;
-        gl.endQuery(ext.TIME_ELAPSED_EXT);
-    }
-
-    gpuTimingEnd() {
-        if (!this.options.gpuTiming) return;
-        const ext = this.context.extTimerQuery;
-        const gl = this.context.gl;
-        gl.endQuery(ext.TIME_ELAPSED_EXT);
-    }
-
-    collectGpuTimers(): GPUTimers {
-        const currentLayerTimers = this.gpuTimers;
-        this.gpuTimers = {};
-        return currentLayerTimers;
-    }
-
-    collectDeferredRenderGpuQueries(): WebGLQuery[] {
-        const currentQueries = this.deferredRenderGpuTimeQueries;
-        this.deferredRenderGpuTimeQueries = [];
-        return currentQueries;
-    }
-
-    queryGpuTimers(gpuTimers: GPUTimers): {[layerId: string]: number} {
-        const layers: Record<string, number> = {};
-        for (const layerId in gpuTimers) {
-            const gpuTimer = gpuTimers[layerId];
-            const ext = this.context.extTimerQuery;
-            const gl = this.context.gl;
-            const gpuTime = ext.getQueryParameter(gpuTimer.query, gl.QUERY_RESULT) / (1000 * 1000);
-            ext.deleteQueryEXT(gpuTimer.query);
-            layers[layerId] = gpuTime;
-        }
-        return layers;
-    }
-
-    queryGpuTimeDeferredRender(gpuQueries: WebGLQuery[]): number {
-        if (!this.options.gpuTimingDeferredRender) return 0;
-        const gl = this.context.gl;
-
-        let gpuTime = 0;
-        for (const query of gpuQueries) {
-            gpuTime += gl.getQueryParameter(query, gl.QUERY_RESULT) / (1000 * 1000);
-            gl.deleteQuery(query);
-        }
-
-        return gpuTime;
+    /**
+     * Returns the start time of a measured render section. Production builds strip `PerformanceUtils`,
+     * so the time comes from `performance.now()` while performance statistics collection runs.
+     */
+    _sectionStartTime(): number {
+        return this.context.performanceStatistics ? performance.now() : PerformanceUtils.now();
     }
 
     /**
@@ -1802,18 +1852,18 @@ class Painter {
         if (texture.context !== this.context) {
             return; // Texture is not from this context, cannot cache it.
         }
-        const tileSize = texture.size[0];
-        const textures = this._tileTextures[tileSize];
+        const key = `${texture.format}:${texture.size![0]}`;
+        const textures = this._tileTextures[key];
         if (!textures) {
-            this._tileTextures[tileSize] = [texture];
+            this._tileTextures[key] = [texture];
         } else {
             textures.push(texture);
         }
     }
 
-    getTileTexture(size: number): null | Texture {
-        const textures = this._tileTextures[size];
-        return textures && textures.length > 0 ? textures.pop() : null;
+    getTileTexture(size: number, format: TextureFormat = WebGL2RenderingContext['RGBA8']): null | Texture {
+        const textures = this._tileTextures[`${format}:${size}`];
+        return textures && textures.length > 0 ? textures.pop()! : null;
     }
 
     terrainRenderModeElevated(): boolean {
@@ -1869,25 +1919,36 @@ class Painter {
     }
 
     getOrCreateProgram<T extends ProgramName>(name: T, options?: CreateProgramParams): Program<ProgramUniformsType[T]> {
-        this.cache = this.cache || {};
         const {defines, config, overrideFog, overrideRtt, overrideTerrain, overrideGlobe, precompiled} = options || {};
 
         const globalDefines = this.currentGlobalDefines(name, overrideFog, overrideRtt, overrideTerrain, overrideGlobe);
-        const allDefines = globalDefines.concat(defines || []);
-
         const shaderSource = this.getShaderSource(name);
-        const hdUniforms = HD.programUniforms as Record<string, (context: Context) => UniformBindings> | undefined;
-        const standardUniforms = Standard.programUniforms as Record<string, (context: Context) => UniformBindings> | undefined;
-        const uniforms = (programUniforms as Record<string, (context: Context) => UniformBindings>)[name] ||
-            (hdUniforms && hdUniforms[name]) ||
-            (standardUniforms && standardUniforms[name]);
-        const key = Program.cacheKey(shaderSource, name, allDefines, config);
+        const key = Program.cacheKey(shaderSource, name, globalDefines, defines, config);
 
-        if (!this.cache[key]) {
-            this.cache[key] = new Program(this.context, name, shaderSource, config, uniforms, allDefines, precompiled);
+        let program = this.cache.get(key);
+        if (!program) {
+            const hdUniforms = HD.programUniforms as Record<string, (context: Context) => UniformBindings> | undefined;
+            const standardUniforms = Standard.programUniforms as Record<string, (context: Context) => UniformBindings> | undefined;
+            const uniforms = (programUniforms as Record<string, (context: Context) => UniformBindings>)[name] ||
+                (hdUniforms && hdUniforms[name]) ||
+                (standardUniforms && standardUniforms[name]);
+            const allDefines = defines ? globalDefines.concat(defines) : globalDefines;
+            // Skips ProgramPrecompiler's requests: its guesses include variants the current state doesn't produce.
+            Debug.run(() => !precompiled && assertRebuildsFromDeviceNeutralKey(this, key, shaderSource, config ? config.defines() : [], allDefines));
+            const creationStartTime = this._sectionStartTime();
+            const linked = this._listPrecompiler ? this._listPrecompiler.take(key) : null;
+            program = new Program(this.context, name, shaderSource, config, uniforms!, allDefines, precompiled, linked);
+            this.context.performanceStatistics?.recordProgramCreation(creationStartTime);
+            this.cache.set(key, program);
         }
 
-        return this.cache[key] as Program<ProgramUniformsType[T]>;
+        const recording = this._programRecordingDuringLoad;
+        // Skips ProgramPrecompiler's requests; those are guesses, not what actually needs.
+        if (recording && !precompiled && !recording.firstUse.has(key)) {
+            recording.firstUse.set(key, browser.now() - recording.start);
+        }
+
+        return program as Program<ProgramUniformsType[T]>;
     }
 
     // Returns shader source metadata for a program name, including the usedDefines set
@@ -1940,7 +2001,32 @@ class Painter {
         }
     }
 
+    initListPrecompiler(framePending: () => boolean) {
+        this._listPrecompilerToCreate = {framePending};
+    }
+
+    // After each frame: the first one creates the list precompiler, the later ones feed it.
+    _updateListPrecompiler(styleId: string | null) {
+        if (this._listPrecompilerToCreate) {
+            const {framePending} = this._listPrecompilerToCreate;
+            this._listPrecompilerToCreate = null;
+            const list = precompileListFor(PRECOMPILE_LISTS, styleId, this.transform);
+            if (list) this._listPrecompiler = new ListPrecompiler(this, list, framePending);
+        } else if (this._listPrecompiler) {
+            this._listPrecompiler.afterFrame();
+        }
+    }
+
+    // Stops the list precompiler, or keeps it from being created.
+    stopListPrecompiler(context: 'contextLost' | 'contextAlive') {
+        this._listPrecompilerToCreate = null;
+        if (!this._listPrecompiler) return;
+        this._listPrecompiler.stop(context);
+        this._listPrecompiler = null;
+    }
+
     destroy() {
+        this.stopListPrecompiler('contextAlive');
         if (this._terrain) {
             this._terrain.destroy();
         }
@@ -1952,6 +2038,12 @@ class Painter {
             this.globeSharedBuffers.destroy();
         }
         this.emptyTexture.destroy();
+        for (const textures of Object.values(this._tileTextures)) {
+            for (const texture of textures) {
+                texture.destroy();
+            }
+        }
+        this._tileTextures = {};
         if (this.debugOverlayTexture) {
             this.debugOverlayTexture.destroy();
         }
@@ -1978,7 +2070,7 @@ class Painter {
 
     uploadCommonLightUniforms(context: Context, program: Program<LightsUniformsType>, lightOverrides?: LightOverrides) {
         const values = lightOverrides && this._lightsUniforms ?
-            lightsUniformValues(this.style.directionalLight, this.style.ambientLight, this.style, lightOverrides) :
+            lightsUniformValues(this.style.directionalLight!, this.style.ambientLight!, this.style, lightOverrides) :
             this._lightsUniforms;
         if (values) program.setLightsUniformValues(context, values);
     }
@@ -2003,32 +2095,6 @@ class Painter {
         }
     }
 
-    setTileLoadedFlag(flag: boolean) {
-        this.tileLoaded = flag;
-    }
-
-    saveCanvasCopy() {
-        const canvas = this.canvasCopy();
-        if (!canvas) return;
-        this.frameCopies.push(canvas);
-        this.tileLoaded = false;
-    }
-
-    canvasCopy(): WebGLTexture | null | undefined {
-        const gl = this.context.gl;
-        const texture = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, 0);
-        return texture;
-    }
-
-    getCanvasCopiesAndTimestamps(): CanvasCopyInstances {
-        return {
-            canvasCopies: this.frameCopies,
-            timeStamps: this.loadTimeStamps
-        };
-    }
-
     averageElevationNeedsEasing(): boolean {
         if (!this.transform._elevation) return false;
 
@@ -2043,7 +2109,7 @@ class Painter {
 
     getBackgroundTiles(): Record<number, Tile> {
         const oldTiles = this._backgroundTiles;
-        const newTiles = this._backgroundTiles = {};
+        const newTiles: Record<number, Tile> = this._backgroundTiles = {};
 
         const tileSize = 512;
         const tileIDs = this.transform.coveringTiles({tileSize});
@@ -2093,12 +2159,13 @@ class Painter {
     }
 
     isTileAffectedByFog(id: OverscaledTileID): boolean {
-        if (!this.style || !this.style.fog) return false;
+        if (!this._fogVisible) return false;
         if (this.transform.projection.name === 'globe') return true;
 
-        let cachedRange = this._cachedTileFogOpacities[id.key];
+        let cachedRange = this._cachedTileFogOpacities.get(id.key);
         if (!cachedRange) {
-            this._cachedTileFogOpacities[id.key] = cachedRange = this.style.fog.getOpacityForTile(id);
+            cachedRange = this.style.fog!.getOpacityForTile(id);
+            this._cachedTileFogOpacities.set(id.key, cachedRange);
         }
 
         return cachedRange[0] >= FOG_OPACITY_THRESHOLD || cachedRange[1] >= FOG_OPACITY_THRESHOLD;

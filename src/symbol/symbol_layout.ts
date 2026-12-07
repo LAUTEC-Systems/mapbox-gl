@@ -2,9 +2,10 @@ import Anchor from './anchor';
 import {getAnchors, getCenterAnchor} from './get_anchors';
 import {shapeText} from './shaping';
 import {shapeIcon, WritingMode, fitIconToText} from './shaping_shared';
-import {evaluateVariableOffset, getAppearanceIconValues, getAppearanceTextValues, getScaledImageVariant, getAnchorJustification, computeFontScale, packSizeForVertex} from './symbol_layout_shared';
+import {getNorthOffset} from '../geo/projection/tile_transform';
+import {rotatesInTileSpace, evaluateVariableOffset, getAppearanceIconValues, getAppearanceTextValues, getScaledImageVariant, getAnchorJustification, packSizeForVertex} from './symbol_layout_shared';
 import {getGlyphQuads, getIconQuads, getIconQuadsNumber, type SymbolQuad} from './quads';
-import {warnOnce, degToRad, clamp} from '../util/util';
+import {warnOnce, degToRad} from '../util/util';
 import {
     allowsVerticalWritingMode,
     allowsLetterSpacing
@@ -42,11 +43,11 @@ import type {ImageRasterizationTasks} from '../render/image_manager';
 import type SymbolAppearance from '../style/appearance';
 
 function isPositionedIcon(icon: unknown): icon is PositionedIcon {
-    return icon["imagePrimary"] !== undefined &&
-        icon["top"] !== undefined &&
-        icon["bottom"] !== undefined &&
-        icon["left"] !== undefined &&
-        icon["right"] !== undefined;
+    return (icon as Partial<PositionedIcon>)["imagePrimary"] !== undefined &&
+        (icon as Partial<PositionedIcon>)["top"] !== undefined &&
+        (icon as Partial<PositionedIcon>)["bottom"] !== undefined &&
+        (icon as Partial<PositionedIcon>)["left"] !== undefined &&
+        (icon as Partial<PositionedIcon>)["right"] !== undefined;
 }
 
 function isFullyStretchableX(icon: PositionedIcon) {
@@ -66,25 +67,23 @@ function getPositionedIconSize(icon: PositionedIcon) {
 }
 
 // The symbol layout process needs `text-size` evaluated at up to five different zoom levels, and
-// `icon-size` at up to three:
+// `icon-size` at up to four:
 //
 //   1. `text-size` at the zoom level of the bucket. Used to calculate a per-feature size for source `text-size`
-//       expressions, and to calculate the box dimensions for icon-text-fit.
+//       expressions.
 //   2. `icon-size` at the zoom level of the bucket. Used to calculate a per-feature size for source `icon-size`
 //       expressions.
-//   3. `text-size` and `icon-size` at the zoom level of the bucket, plus one. Used to calculate collision boxes.
-//   4. `text-size` at zoom level 18. Used for something line-symbol-placement-related.
+//   3. `text-size` and `icon-size` at the zoom level of the bucket, plus one; for `text-size`, the larger of that
+//       and (1), which is the largest size the bucket can be drawn at. Used to calculate collision boxes, the
+//       icon-text-fit box, and the size an image in a label is measured in em against.
+//   4. `text-size` at zoom level 18. Used as a size that is the same at every zoom level when spacing labels
+//       along a line, so that the anchors do not move as the map zooms.
 //   5.  For composite `*-size` expressions: two zoom levels of curve stops that "cover" the zoom level of the
 //       bucket. These go into a vertex buffer and are used by the shader to interpolate the size at render time.
 //
 // (1) and (2) are stored in `bucket.layers[0].layout`. The remainder are below.
 //
 export type Sizes = {
-    scaleFactor: number,
-    textScaleFactor: number
-    iconScaleFactor: number
-    textSizeScaleRange: [number, number]
-    iconSizeScaleRange: [number, number]
     layoutTextSize: PossiblyEvaluatedPropertyValue<number> // (3);
     layoutIconSize: PossiblyEvaluatedPropertyValue<number> // (3);
     textMaxSize: PossiblyEvaluatedPropertyValue<number>    // (4);
@@ -188,10 +187,10 @@ function getUpdateSymbolBoundingBox(
 
     // Calculate bounding box from shaped icon or text.
     // Note: for text, shaped.top/bottom/left/right already include the text-offset.
-    const top = shaped.top - collisionPadding[1];
-    const bottom = shaped.bottom + collisionPadding[3];
-    const left = shaped.left - collisionPadding[0];
-    const right = shaped.right + collisionPadding[2];
+    const top = shaped.top - collisionPadding[1]!;
+    const bottom = shaped.bottom + collisionPadding[3]!;
+    const left = shaped.left - collisionPadding[0]!;
+    const right = shaped.right + collisionPadding[2]!;
 
     const newBBox: SymbolBoundingBox = {
         top,
@@ -236,11 +235,11 @@ type ShapedTextOrientations = {horizontal: Partial<Record<PlacementTypes, Shapin
 export type SymbolFeatureData = {
     feature: SymbolFeature,
     shapedTextOrientations: ShapedTextOrientations,
-    shapedText: Shaping,
+    shapedText: Shaping | undefined,
     shapedIcon: PositionedIcon,
     iconPrimary: ImageVariant,
     iconSecondary: ImageVariant,
-    verticallyShapedIcon: PositionedIcon,
+    verticallyShapedIcon: PositionedIcon | undefined,
     layoutTextSize: number,
     layoutIconSize: number,
     textOffset: [number, number],
@@ -275,7 +274,6 @@ export function performSymbolLayout(bucket: SymbolBucket,
                              imagePositions: ImagePositionMap,
                              canonical: CanonicalTileID,
                              tileZoom: number,
-                             scaleFactor: number = 1,
                              pixelRatio: number,
                              imageRasterizationTasks: ImageRasterizationTasks,
                              worldview: string | undefined,
@@ -292,40 +290,37 @@ export function performSymbolLayout(bucket: SymbolBucket,
     bucket.compareText = {};
     bucket.iconsNeedLinear = false;
 
-    const layout = bucket.layers[0].layout;
-    const unevaluatedLayoutValues = bucket.layers[0]._unevaluatedLayout._values;
+    const layout = bucket.layers[0]!.layout;
 
     const sizes = {} as Sizes;
 
-    sizes.scaleFactor = scaleFactor;
-    sizes.textSizeScaleRange = layout.get('text-size-scale-range');
-    sizes.iconSizeScaleRange = layout.get('icon-size-scale-range');
-    const [textSizeScaleRangeMin, textSizeScaleRangeMax] = sizes.textSizeScaleRange;
-    const [iconSizeScaleRangeMin, iconSizeScaleRangeMax] = sizes.iconSizeScaleRange;
-    sizes.textScaleFactor = clamp(sizes.scaleFactor, textSizeScaleRangeMin, textSizeScaleRangeMax);
-    sizes.iconScaleFactor = clamp(sizes.scaleFactor, iconSizeScaleRangeMin, iconSizeScaleRangeMax);
-    const unevaluatedTextSize = unevaluatedLayoutValues['text-size'];
-    const unevaluatedIconSize = unevaluatedLayoutValues['icon-size'];
+    const unevaluatedTextSize = bucket.layers[0]!.getLayoutPropertyValue<number, PossiblyEvaluatedPropertyValue<number>>('text-size');
+    const unevaluatedIconSize = bucket.layers[0]!.getLayoutPropertyValue<number, PossiblyEvaluatedPropertyValue<number>>('icon-size');
 
     if (bucket.textSizeData.kind === 'composite') {
         const {minZoom, maxZoom} = bucket.textSizeData;
         sizes.compositeTextSizes = [
-            unevaluatedTextSize.possiblyEvaluate(new EvaluationParameters(minZoom, {worldview}), canonical),
-            unevaluatedTextSize.possiblyEvaluate(new EvaluationParameters(maxZoom, {worldview}), canonical)
+            unevaluatedTextSize!.possiblyEvaluate(new EvaluationParameters(minZoom, {worldview}), canonical),
+            unevaluatedTextSize!.possiblyEvaluate(new EvaluationParameters(maxZoom, {worldview}), canonical)
         ];
     }
 
     if (bucket.iconSizeData.kind === 'composite') {
         const {minZoom, maxZoom} = bucket.iconSizeData;
         sizes.compositeIconSizes = [
-            unevaluatedIconSize.possiblyEvaluate(new EvaluationParameters(minZoom, {worldview}), canonical, availableImages),
-            unevaluatedIconSize.possiblyEvaluate(new EvaluationParameters(maxZoom, {worldview}), canonical, availableImages)
+            unevaluatedIconSize!.possiblyEvaluate(new EvaluationParameters(minZoom, {worldview}), canonical, availableImages),
+            unevaluatedIconSize!.possiblyEvaluate(new EvaluationParameters(maxZoom, {worldview}), canonical, availableImages)
         ];
     }
 
-    sizes.layoutTextSize = unevaluatedTextSize.possiblyEvaluate(new EvaluationParameters(tileZoom + 1, {worldview}), canonical);
-    sizes.layoutIconSize = unevaluatedIconSize.possiblyEvaluate(new EvaluationParameters(tileZoom + 1, {worldview}), canonical, availableImages);
-    sizes.textMaxSize = unevaluatedTextSize.possiblyEvaluate(new EvaluationParameters(18, {worldview}), canonical);
+    // The layer stops being drawn at its own maxzoom, so a size above that is not one the bucket is ever
+    // drawn at and must not enter its size range.
+    const {maxzoom} = bucket.layers[0]!;
+    const nextZoom = maxzoom != null ? Math.min(tileZoom + 1, maxzoom) : tileZoom + 1;
+
+    sizes.layoutTextSize = unevaluatedTextSize!.possiblyEvaluate(new EvaluationParameters(nextZoom, {worldview}), canonical);
+    sizes.layoutIconSize = unevaluatedIconSize!.possiblyEvaluate(new EvaluationParameters(nextZoom, {worldview}), canonical, availableImages);
+    sizes.textMaxSize = unevaluatedTextSize!.possiblyEvaluate(new EvaluationParameters(18, {worldview}), canonical);
 
     const symbolPlacement = layout.get('symbol-placement');
     const textAlongLine = layout.get('text-rotation-alignment') === 'map' && symbolPlacement !== 'point';
@@ -346,7 +341,7 @@ export function performSymbolLayout(bucket: SymbolBucket,
 
         let elevationFeatureIndex = 0xffff;
         if (bucket.hdExt && feature.properties && Object.hasOwn(feature.properties, PROPERTY_ELEVATION_ID)) {
-            const elevationFeatureId = +feature.properties[PROPERTY_ELEVATION_ID];
+            const elevationFeatureId = +feature.properties[PROPERTY_ELEVATION_ID]!;
             if (!Number.isNaN(elevationFeatureId)) {
                 const resolved = bucket.hdExt.resolveRoadElevation(feature, elevationFeatureId);
                 if (resolved === 'defer') {
@@ -358,9 +353,10 @@ export function performSymbolLayout(bucket: SymbolBucket,
 
         const fontstack = layout.get('text-font').evaluate(feature, {}, canonical).join(',');
 
-        const layoutTextSizeThisZoom = textSize.evaluate(feature, {}, canonical) * sizes.textScaleFactor;
-        const layoutTextSize = sizes.layoutTextSize.evaluate(feature, {}, canonical) * sizes.textScaleFactor;
-        const layoutIconSize = sizes.layoutIconSize.evaluate(feature, {}, canonical, availableImages) * sizes.iconScaleFactor;
+        const layoutTextSize = Math.max(
+            sizes.layoutTextSize.evaluate(feature, {}, canonical),
+            textSize.evaluate(feature, {}, canonical)) * bucket.textScaleFactor;
+        const layoutIconSize = sizes.layoutIconSize.evaluate(feature, {}, canonical, availableImages) * bucket.iconScaleFactor;
 
         const shapedTextOrientations: ShapedTextOrientations = {
             horizontal: {},
@@ -408,7 +404,7 @@ export function performSymbolLayout(bucket: SymbolBucket,
                     // writing mode, thus, default left justification is used. If Latin
                     // scripts would need to be supported, this should take into account other justifications.
                     shapedTextOrientations.vertical = shapeText(text, glyphMap, glyphPositions, imagePositions, fontstack, maxWidth, lineHeight, textAnchor,
-                                                                textJustify, spacingIfAllowed, textOffset, WritingMode.vertical, true, layoutTextSize, layoutTextSizeThisZoom, pixelRatio, sizes.textScaleFactor);
+                                                                textJustify, spacingIfAllowed, textOffset, WritingMode.vertical, true, layoutTextSize, pixelRatio, bucket.textScaleFactor);
                 }
             };
 
@@ -421,18 +417,17 @@ export function performSymbolLayout(bucket: SymbolBucket,
 
                 let singleLine = false;
                 for (let i = 0; i < justifications.length; i++) {
-                    const justification: TextJustify = justifications[i];
+                    const justification: TextJustify = justifications[i]!;
                     if (shapedTextOrientations.horizontal[justification]) continue;
                     if (singleLine) {
                         // If the shaping for the first justification was only a single line, we
                         // can re-use it for the other justifications
-                        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-                        shapedTextOrientations.horizontal[justification] = shapedTextOrientations.horizontal[0];
+                        shapedTextOrientations.horizontal[justification] = (shapedTextOrientations.horizontal as Record<number, Shaping>)[0];
                     } else {
                         // If using text-variable-anchor for the layer, we use a center anchor for all shapings and apply
                         // the offsets for the anchor in the placement step.
                         const shaping = shapeText(text, glyphMap, glyphPositions, imagePositions, fontstack, maxWidth, lineHeight, 'center',
-                                                  justification, spacingIfAllowed, textOffset, WritingMode.horizontal, false, layoutTextSize, layoutTextSizeThisZoom, pixelRatio, sizes.textScaleFactor);
+                                                  justification, spacingIfAllowed, textOffset, WritingMode.horizontal, false, layoutTextSize, pixelRatio, bucket.textScaleFactor);
                         if (shaping) {
                             shapedTextOrientations.horizontal[justification] = shaping;
                             singleLine = shaping.positionedLines.length === 1;
@@ -449,7 +444,7 @@ export function performSymbolLayout(bucket: SymbolBucket,
 
                 if (isPointPlacement || ((layout.get("text-writing-mode").includes('horizontal')) || !allowsVerticalWritingMode(unformattedText))) {
                     const shaping = shapeText(text, glyphMap, glyphPositions, imagePositions, fontstack, maxWidth, lineHeight, textAnchor, textJustify, spacingIfAllowed,
-                                            textOffset, WritingMode.horizontal, false, layoutTextSize, layoutTextSizeThisZoom, pixelRatio, sizes.textScaleFactor);
+                                            textOffset, WritingMode.horizontal, false, layoutTextSize, pixelRatio, bucket.textScaleFactor);
                     if (shaping) shapedTextOrientations.horizontal[textJustify] = shaping;
                 }
 
@@ -458,26 +453,26 @@ export function performSymbolLayout(bucket: SymbolBucket,
             }
         }
 
-        let shapedIcon: PositionedIcon;
+        let shapedIcon!: PositionedIcon;
         let isSDFIcon = false;
-        let iconPrimary: ImageVariant;
-        let primaryImage: StyleImage;
-        let iconSecondary: ImageVariant;
-        let secondaryImage: StyleImage;
-        let iconOffset: [number, number];
-        let iconAnchor: SymbolAnchor;
+        let iconPrimary!: ImageVariant;
+        let primaryImage!: StyleImage;
+        let iconSecondary!: ImageVariant;
+        let secondaryImage!: StyleImage;
+        let iconOffset!: [number, number];
+        let iconAnchor!: SymbolAnchor;
         const iconTextFit = layout.get('icon-text-fit').evaluate(feature, {}, canonical);
         if (feature.icon && feature.icon.hasPrimary()) {
-            const icons = getScaledImageVariant(feature.icon, bucket.iconSizeData, unevaluatedLayoutValues['icon-size'], canonical, bucket.zoom, feature, pixelRatio, sizes.iconScaleFactor, worldview, availableImages);
-            iconPrimary = icons.iconPrimary;
-            iconSecondary = icons.iconSecondary;
+            const icons = getScaledImageVariant(feature.icon, bucket.iconSizeData, unevaluatedIconSize!, canonical, bucket.zoom, feature, pixelRatio, bucket.iconScaleFactor, worldview, availableImages);
+            iconPrimary = icons.iconPrimary!;
+            iconSecondary = icons.iconSecondary!;
             const primaryImageSerialized = iconPrimary.toString();
-            primaryImage = imageMap.get(primaryImageSerialized);
+            primaryImage = imageMap.get(primaryImageSerialized)!;
             if (primaryImage) {
                 iconOffset = layout.get('icon-offset').evaluate(feature, {}, canonical);
                 iconAnchor = layout.get('icon-anchor').evaluate(feature, {}, canonical);
                 shapedIcon = shapeIcon(
-                    imagePositions.get(primaryImageSerialized),
+                    imagePositions.get(primaryImageSerialized)!,
                     iconSecondary ? imagePositions.get(iconSecondary.toString()) : undefined,
                     iconOffset,
                     iconAnchor
@@ -498,7 +493,7 @@ export function performSymbolLayout(bucket: SymbolBucket,
 
             if (iconSecondary) {
                 const secondaryImageSerialized = iconSecondary.toString();
-                secondaryImage = imageMap.get(secondaryImageSerialized);
+                secondaryImage = imageMap.get(secondaryImageSerialized)!;
             }
         }
 
@@ -509,7 +504,7 @@ export function performSymbolLayout(bucket: SymbolBucket,
             bucket.iconsInText = shapedText ? shapedText.iconsInText : false;
         }
 
-        const fontScale = computeFontScale(layoutTextSize, sizes.textScaleFactor);
+        const fontScale = layoutTextSize / ONE_EM;
         const {defaultShapedIcon, verticallyShapedIcon} = fitIconsToText(bucket, shapedIcon, layout, feature, canonical, shapedTextOrientations, fontScale, iconOffset, iconTextFit);
 
         if (iconTextFit !== 'none' && shapedIcon && (isFullyStretchableX(shapedIcon) || isFullyStretchableY(shapedIcon))) {
@@ -524,8 +519,8 @@ export function performSymbolLayout(bucket: SymbolBucket,
 
         shapedIcon = defaultShapedIcon;
 
-        const {iconBBox, iconVerticalBBox, textBBox, textVerticalBBox} = mergeAppearancesBboxes(bucket, shapedIcon, verticallyShapedIcon,
-            layout, feature, canonical, layoutIconSize, iconOffset, sizes, imagePositions, iconAnchor, shapedTextOrientations, layoutTextSize, textOffset, availableImages);
+        const {iconBBox, iconVerticalBBox, textBBox, textVerticalBBox} = mergeAppearancesBboxes(bucket, shapedIcon, verticallyShapedIcon!,
+            layout, feature, canonical, layoutIconSize, iconOffset, sizes, imagePositions, iconAnchor, shapedTextOrientations, layoutTextSize, textOffset, availableImages!);
 
         featureData.push({
             feature,
@@ -560,9 +555,7 @@ export function performSymbolLayout(bucket: SymbolBucket,
 function getLayoutProperties(layout: PossiblyEvaluated<LayoutProps>, feature: SymbolFeature, canonical: CanonicalTileID) {
     const baseIconRotate = layout.get('icon-rotate').evaluate(feature, {}, canonical);
     const baseTextRotate = layout.get('text-rotate').evaluate(feature, {}, canonical);
-    const [iconSizeScaleRangeMin, iconSizeScaleRangeMax] = layout.get('icon-size-scale-range');
-    const iconScaleFactor = clamp(1, iconSizeScaleRangeMin, iconSizeScaleRangeMax);
-    return {baseIconRotate, baseTextRotate, iconScaleFactor};
+    return {baseIconRotate, baseTextRotate};
 }
 
 function mergeAppearancesBboxes(bucket: SymbolBucket, shapedIcon: PositionedIcon, verticallyShapedIcon: PositionedIcon, layout: PossiblyEvaluated<LayoutProps>,
@@ -570,7 +563,7 @@ function mergeAppearancesBboxes(bucket: SymbolBucket, shapedIcon: PositionedIcon
     iconAnchor: SymbolAnchor, shapedTextOrientations: ShapedTextOrientations, layoutTextSize: number, textOffset: [number, number], availableImages: ImageId[]
 ) {
     const symbolLayer = bucket.layers[0];
-    const appearances = symbolLayer.appearances;
+    const appearances = symbolLayer!.appearances;
     if (appearances.length === 0) {
         return {iconBBox: null, iconVerticalBBox: null, textBBox: null, textVerticalBBox: null};
     }
@@ -590,7 +583,7 @@ function mergeAppearancesBboxes(bucket: SymbolBucket, shapedIcon: PositionedIcon
         textBBox: null,
         textVerticalBBox: null
     };
-    const {baseIconRotate, baseTextRotate, iconScaleFactor} = getLayoutProperties(layout, feature, canonical);
+    const {baseIconRotate, baseTextRotate} = getLayoutProperties(layout, feature, canonical);
 
     // Compute the base bbox using layout properties.
     // Icons: no pre-scaling — keep coordinates in displaySize units so the placement system
@@ -619,13 +612,13 @@ function mergeAppearancesBboxes(bucket: SymbolBucket, shapedIcon: PositionedIcon
     for (const appearance of appearances) {
 
         if (appearance.hasIconLayoutProperties()) {
-            updateIconBoundingBoxes(iconBBoxes, bucket, symbolLayer, appearance, feature, canonical, iconOffset, baseIconRotate,
-                layoutIconSize, sizes, shapedIcon, imagePositions, iconScaleFactor, iconAnchor, availableImages);
+            updateIconBoundingBoxes(iconBBoxes, bucket, symbolLayer!, appearance, feature, canonical, iconOffset, baseIconRotate,
+                layoutIconSize, sizes, shapedIcon, imagePositions, iconAnchor, availableImages);
         }
 
         if (appearance.hasTextLayoutProperties()) {
-            updateTextBoundingBoxes(textBBoxes, symbolLayer, appearance, feature, canonical, textOffset, baseTextRotate,
-                layoutTextSize, defaultHorizontalShaping, shapedTextOrientations.vertical);
+            updateTextBoundingBoxes(textBBoxes, symbolLayer!, appearance, feature, canonical, textOffset, baseTextRotate,
+                layoutTextSize, defaultHorizontalShaping!, shapedTextOrientations.vertical!);
         }
     }
 
@@ -634,17 +627,17 @@ function mergeAppearancesBboxes(bucket: SymbolBucket, shapedIcon: PositionedIcon
 
 // Updates the icon bounding boxes with the appearance ones
 function updateIconBoundingBoxes(input : {iconBBox: SymbolBoundingBox | null, iconVerticalBBox: SymbolBoundingBox | null}, bucket: SymbolBucket, symbolLayer: SymbolStyleLayer, appearance: SymbolAppearance, feature: SymbolFeature, canonical: CanonicalTileID,
-    iconOffset: [number, number], baseIconRotate: number, layoutIconSize: number, sizes: Sizes, shapedIcon: PositionedIcon, imagePositions: ImagePositionMap, iconScaleFactor: number,
+    iconOffset: [number, number], baseIconRotate: number, layoutIconSize: number, sizes: Sizes, shapedIcon: PositionedIcon, imagePositions: ImagePositionMap,
     iconAnchor: SymbolAnchor, availableImages: ImageId[]) {
 
-    const {appearanceIconOffset, appearanceIconRotate, appearanceIconSize} = getAppearanceIconValues(appearance, symbolLayer, feature, canonical, iconOffset, baseIconRotate, layoutIconSize, sizes.iconScaleFactor);
+    const {appearanceIconOffset, appearanceIconRotate, appearanceIconSize} = getAppearanceIconValues(appearance, symbolLayer, feature, canonical, iconOffset, baseIconRotate, layoutIconSize, bucket.iconScaleFactor);
 
     let appearanceShapedIcon: PositionedIcon | null = null;
     let appearanceVerticallyShapedIcon: PositionedIcon | null = null;
 
-    let imagePositionToUse: ImagePosition = null;
+    let imagePositionToUse: ImagePosition | null = null;
     if (appearance.hasLayoutProperty('icon-image')) {
-        imagePositionToUse = getAppearanceImagePosition(bucket, symbolLayer, appearance, feature, canonical, imagePositions, iconScaleFactor, availableImages);
+        imagePositionToUse = getAppearanceImagePosition(bucket, symbolLayer, appearance, feature, canonical, imagePositions, availableImages);
     } else if (shapedIcon) {
         imagePositionToUse = shapedIcon.imagePrimary;
     }
@@ -678,20 +671,20 @@ function updateIconBoundingBoxes(input : {iconBBox: SymbolBoundingBox | null, ic
 // which would create a circular import.
 
 function getAppearanceImagePosition(bucket: SymbolBucket, symbolLayer: SymbolStyleLayer, appearance: SymbolAppearance, feature: SymbolFeature, canonical: CanonicalTileID,
-    imagePositions: ImagePositionMap, iconScaleFactor: number, availableImages: ImageId[]) {
-    let imagePositionToUse: ImagePosition = null;
+    imagePositions: ImagePositionMap, availableImages: ImageId[]) {
+    let imagePositionToUse: ImagePosition | null = null;
     const appearanceIconImage = symbolLayer.getAppearanceValueAndResolveTokens(appearance, 'icon-image', feature, canonical, availableImages);
     if (appearanceIconImage) {
         const icon = bucket.getResolvedImageFromTokens(appearanceIconImage as string);
         // Use the appearance's icon-size if defined, otherwise fall back to the layout's icon-size.
-        // This must match getCombinedIconPrimary's logic (used when building iconDependencies),
+        // This must match getCombinedIconVariants's logic (used when building iconDependencies),
         // so that the image variant key matches what was stored in iconPositions.
         const unevaluatedIconSize = (appearance.hasLayoutProperty('icon-size') ?
             appearance.getUnevaluatedLayoutProperty('icon-size') :
-            symbolLayer._unevaluatedLayout._values['icon-size']) as PropertyValue<number, PossiblyEvaluatedPropertyValue<number>>;
+            symbolLayer.getLayoutPropertyValue('icon-size')) as PropertyValue<number, PossiblyEvaluatedPropertyValue<number>>;
         const iconSizeData = getSizeData(bucket.zoom, unevaluatedIconSize, bucket.worldview, availableImages);
-        const imageVariant = getScaledImageVariant(icon, iconSizeData, unevaluatedIconSize, canonical, bucket.zoom, feature, bucket.pixelRatio, iconScaleFactor, bucket.worldview, availableImages);
-        imagePositionToUse = imagePositions.get(imageVariant.iconPrimary.toString());
+        const imageVariant = getScaledImageVariant(icon!, iconSizeData, unevaluatedIconSize, canonical, bucket.zoom, feature, bucket.pixelRatio, bucket.iconScaleFactor, bucket.worldview, availableImages);
+        imagePositionToUse = imagePositions.get(imageVariant.iconPrimary!.toString())!;
     }
     return imagePositionToUse;
 }
@@ -761,7 +754,8 @@ export function checkCrossFadeImagePositions(primary: ImageVariant, secondary: I
 }
 
 export function postRasterizationSymbolLayout(bucket: SymbolBucket, bucketData: SymbolBucketData, showCollisionBoxes: boolean,
-    availableImages: ImageId[], canonical: CanonicalTileID, tileZoom: number, projection: Projection, brightness: number | null, imageMap: StyleImageMap<StringifiedImageVariant>, imageAtlas: {iconPositions: ImagePositionMap}) {
+    availableImages: ImageId[], canonical: CanonicalTileID, tileZoom: number, projection: Projection, brightness: number | null, imageMap: StyleImageMap<StringifiedImageVariant>, imageAtlas: {iconPositions: ImagePositionMap},
+    stableIdField?: 'id' | null) {
 
     bucket.iconAtlasPositions = imageAtlas.iconPositions;
     const {featureData, sizes, textAlongLine, symbolPlacement, coverageFrcMask, coveragePolygons, coverageTileZoom, symbolAnchorInFrcCoverage} = bucketData;
@@ -769,6 +763,10 @@ export function postRasterizationSymbolLayout(bucket: SymbolBucket, bucketData: 
     // no secondary. Include bucket.hasAnySecondaryIcon so transitioning vertices are created and the
     // iconTransitioningVertexBuffer is populated for appearance-driven cross-fades.
     const hasAnySecondaryIcon = bucketData.hasAnySecondaryIcon || bucket.hasAnySecondaryIcon;
+
+    // Index in symbolInstances of the symbol with each stable id, or -1 if several symbols share it;
+    // not built when the source has no stable ids
+    const symbolOfId = stableIdField ? new Map<number, number>() : null;
 
     for (const data of featureData) {
         const {shapedIcon, verticallyShapedIcon, feature, shapedTextOrientations, shapedText, layoutTextSize, layoutIconSize,
@@ -783,23 +781,51 @@ export function postRasterizationSymbolLayout(bucket: SymbolBucket, bucketData: 
         checkCrossFadeImagePositions(iconPrimary, iconSecondary, imageAtlas.iconPositions);
 
         if (shapedText || shapedIcon) {
+            const start = bucket.symbolInstances.length;
             addFeature(bucket, feature, shapedTextOrientations, shapedIcon, verticallyShapedIcon, imageMap, sizes, layoutTextSize,
                 layoutIconSize, textOffset, isSDFIcon, availableImages, canonical, projection, brightness, hasAnySecondaryIcon, iconTextFit,
                 iconOffset, textAlongLine, symbolPlacement, iconCollisionBounds, iconVerticalCollisionBounds, textCollisionBounds, textVerticalCollisionBounds,
                 coverageFrcMask, coveragePolygons, coverageTileZoom, symbolAnchorInFrcCoverage, elevationFeatureIndex);
+            // Only a single point keeps its anchor across tiles. A feature repeated along its geometry would give several
+            // symbols the same id, and a line or polygon anchor moves with the tile's clipping; those are matched by anchor instead
+            const stableId = symbolOfId ? feature[stableIdField!] : undefined;
+            if (bucket.symbolInstances.length - start === 1 && feature.type === 'Point' && typeof stableId === 'number') {
+                // Only non-negative integers that a number holds exactly, so distinct uint64 ids can't collapse into one
+                if (!Number.isSafeInteger(stableId) || stableId < 0) {
+                    warnOnce(`Stable id ${stableId} in layer ${bucket.layers[0]!.id} is not uint64`);
+                } else if (symbolOfId!.has(stableId)) {
+                    // Ids are not guaranteed unique in a source layer; symbols of features sharing one are matched by anchor instead
+                    warnOnce(`Duplicate stable id ${stableId} in layer ${bucket.layers[0]!.id}`);
+                    symbolOfId!.set(stableId, -1);
+                } else {
+                    symbolOfId!.set(stableId, start);
+                }
+            }
+        }
+    }
+
+    // One per symbol, parallel to symbolInstances; NaN for symbols without a stable id
+    bucket.stableIds = null;
+    if (symbolOfId) {
+        bucket.stableIds = new Float64Array(bucket.symbolInstances.length).fill(NaN);
+        for (const [id, index] of symbolOfId) {
+            if (index !== -1) bucket.stableIds[index] = id;
         }
     }
 
     if (showCollisionBoxes) {
-        bucket.generateCollisionDebugBuffers(tileZoom, bucket.collisionBoxArray, sizes.textScaleFactor);
+        bucket.generateCollisionDebugBuffers(tileZoom, bucket.collisionBoxArray);
     }
 
+    // Only appearance updates read the positions after layout, so don't ship the tile's whole icon map with every bucket
+    if (bucket.layers[0]!.getAppearances().length === 0) bucket.iconAtlasPositions = undefined;
+
     // All features are populated now — trim the UBO staging arrays before the bucket is transferred.
-    if (bucket.text.uboBinder) bucket.text.uboBinder.finalize();
-    if (bucket.icon.uboBinder) bucket.icon.uboBinder.finalize();
+    bucket.text.uboBinder.finalize();
+    bucket.icon.uboBinder.finalize();
 }
 
-function reconcileImagePosition(shapedIcon: PositionedIcon, atlasIconPositions: ImagePositionMap, iconPrimary: ImageVariant, iconSecondary: ImageVariant) {
+function reconcileImagePosition(shapedIcon: PositionedIcon | undefined, atlasIconPositions: ImagePositionMap, iconPrimary: ImageVariant, iconSecondary: ImageVariant) {
     if (!shapedIcon) return;
 
     const primaryImagePosition = atlasIconPositions.get(iconPrimary.toString());
@@ -817,11 +843,10 @@ function reconcileTextImagePositions(shapedTextOrientations: ShapedTextOrientati
     // changed
 
     for (const orientation in shapedTextOrientations.horizontal) {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
-        reconcileTextOrientationImagePositions(shapedTextOrientations.horizontal[orientation], atlasIconPositions);
+        reconcileTextOrientationImagePositions(shapedTextOrientations.horizontal[orientation as PlacementTypes]!, atlasIconPositions);
     }
 
-    reconcileTextOrientationImagePositions(shapedTextOrientations.vertical, atlasIconPositions);
+    reconcileTextOrientationImagePositions(shapedTextOrientations.vertical!, atlasIconPositions);
 }
 
 function reconcileTextOrientationImagePositions(shapedText: Shaping | null, atlasIconPositions: ImagePositionMap) {
@@ -831,7 +856,7 @@ function reconcileTextOrientationImagePositions(shapedText: Shaping | null, atla
         for (const glyph of line.positionedGlyphs) {
             if (glyph.image !== null) {
                 const imageId = glyph.image.toString();
-                glyph.rect = atlasIconPositions.get(imageId).paddedRect;
+                glyph.rect = atlasIconPositions.get(imageId)!.paddedRect;
             }
         }
     }
@@ -860,7 +885,7 @@ function fitIconsToText(bucket: SymbolBucket, shapedIcon: PositionedIcon | undef
     const defaultShaping = getDefaultHorizontalShaping(shapedTextOrientations.horizontal) || shapedTextOrientations.vertical;
     const iconTextFitPadding = layout.get('icon-text-fit-padding').evaluate(feature, {}, canonical);
     const hasIconTextFit = iconTextFit !== 'none';
-    let defaultShapedIcon = shapedIcon;
+    let defaultShapedIcon = shapedIcon!;
     let verticallyShapedIcon: PositionedIcon | undefined;
     if (shapedIcon && hasIconTextFit) {
         if (bucket.allowVerticalPlacement && shapedTextOrientations.vertical) {
@@ -915,16 +940,11 @@ function addFeature(bucket: SymbolBucket,
     // to use a text-size value that is the same for all zoom levels.
     // bucket calculates text-size at a high zoom level so that all tiles can
     // use the same value when calculating anchor positions.
-    let textMaxSize = sizes.textMaxSize.evaluate(feature, {}, canonical);
-    if (textMaxSize === undefined) {
-        textMaxSize = layoutTextSize * sizes.textScaleFactor;
-    } else {
-        textMaxSize *= sizes.textScaleFactor;
-    }
-    const layout = bucket.layers[0].layout;
+    const textMaxSize = sizes.textMaxSize.evaluate(feature, {}, canonical) * bucket.textScaleFactor;
+    const layout = bucket.layers[0]!.layout;
 
     const glyphSize = ONE_EM;
-    const fontScale = computeFontScale(layoutTextSize, sizes.textScaleFactor);
+    const fontScale = layoutTextSize / glyphSize;
 
     const defaultShaping = getDefaultHorizontalShaping(shapedTextOrientations.horizontal) || shapedTextOrientations.vertical;
 
@@ -935,7 +955,7 @@ function addFeature(bucket: SymbolBucket,
         featureData.textShaping = defaultShaping;
         featureData.iconTextFitPadding = layout.get('icon-text-fit-padding').evaluate(feature, {}, canonical);
         featureData.fontScale = fontScale;
-        featureData.textScaleFactor = sizes.textScaleFactor;
+        featureData.textScaleFactor = bucket.textScaleFactor;
     }
     const isGlobe = projection.name === 'globe';
 
@@ -963,7 +983,7 @@ function addFeature(bucket: SymbolBucket,
 
         // Anchor-in-polygon check for partial coverage: skip symbols inside coverage polygons.
         if (coveragePolygons && coveragePolygons.length > 0 && feature.properties && symbolAnchorInFrcCoverage &&
-            symbolAnchorInFrcCoverage(coveragePolygons, feature.properties, anchor, canonical, coverageTileZoom)) {
+            symbolAnchorInFrcCoverage(coveragePolygons, feature.properties, anchor, canonical, coverageTileZoom!)) {
             return;
         }
 
@@ -980,7 +1000,7 @@ function addFeature(bucket: SymbolBucket,
         }
 
         addSymbol(bucket, anchor, globe, line, shapedTextOrientations,
-            shapedIcon, imageMap, verticallyShapedIcon, bucket.layers[0],
+            shapedIcon, imageMap, verticallyShapedIcon, bucket.layers[0]!,
             bucket.collisionBoxArray, feature.index, feature.sourceLayerIndex,
             bucket.index, textPadding, textAlongLine, textOffset,
             iconBoxScale, iconPadding, iconAlongLine, iconOffset,
@@ -1031,12 +1051,12 @@ function addFeature(bucket: SymbolBucket,
         for (const polygon of classifyRings(feature.geometry, 0)) {
             // 16 here represents 2 pixels
             const poi = findPoleOfInaccessibility(polygon, 16);
-            addSymbolAtAnchor(polygon[0], new Anchor(poi.x, poi.y, 0, 0, undefined), canonical);
+            addSymbolAtAnchor(polygon[0]!, new Anchor(poi.x, poi.y, 0, 0, undefined), canonical);
         }
     } else if (feature.type === 'LineString') {
         // https://github.com/mapbox/mapbox-gl-js/issues/3808
         for (const line of feature.geometry) {
-            addSymbolAtAnchor(line, new Anchor(line[0].x, line[0].y, 0, 0, undefined), canonical);
+            addSymbolAtAnchor(line, new Anchor(line[0]!.x, line[0]!.y, 0, 0, undefined), canonical);
         }
     } else if (feature.type === 'Point') {
         for (const points of feature.geometry) {
@@ -1073,14 +1093,15 @@ function addTextVertices(bucket: SymbolBucket,
                          availableImages: ImageId[],
                          canonical: CanonicalTileID,
                          symbolInstanceIndex: number,
+                         textRotate: number,
                          brightness?: number | null) {
     const glyphQuads = getGlyphQuads(tileAnchor, shapedText, textOffset,
-                            layer, textAlongLine, feature, imageMap, bucket.allowVerticalPlacement, undefined, sizes.textScaleFactor);
+                            layer, textAlongLine, feature, imageMap, bucket.allowVerticalPlacement, textRotate, bucket.textScaleFactor);
 
     const evaluatedTextSize = layer.layout.get('text-size').evaluate(feature, {}, canonical);
     const minZoomSize = sizes.compositeTextSizes ? sizes.compositeTextSizes[0].evaluate(feature, {}, canonical) : 0;
     const maxZoomSize = sizes.compositeTextSizes ? sizes.compositeTextSizes[1].evaluate(feature, {}, canonical) : 0;
-    const textSizeData = packSizeForVertex(bucket.layerIds[0], bucket.textSizeData, evaluatedTextSize, sizes.textScaleFactor, minZoomSize, maxZoomSize);
+    const textSizeData = packSizeForVertex(bucket.layerIds[0]!, bucket.textSizeData, evaluatedTextSize, bucket.textScaleFactor, minZoomSize, maxZoomSize);
 
     bucket.addSymbols(
         bucket.text,
@@ -1116,8 +1137,7 @@ function getDefaultHorizontalShaping(horizontalShaping: Partial<Record<TextJusti
     // and all the justifications have the same collision box
     // eslint-disable-next-line no-unreachable-loop
     for (const justification in horizontalShaping) {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-return
-        return horizontalShaping[justification];
+        return horizontalShaping[justification as TextJustify]!;
     }
     return null;
 }
@@ -1261,9 +1281,21 @@ function addSymbol(bucket: SymbolBucket,
 
     const hasIconTextFit = iconTextFit !== 'none';
 
+    const iconRotatesInTileSpace = rotatesInTileSpace(layer, 'icon');
+    const textRotatesInTileSpace = rotatesInTileSpace(layer, 'text');
+    const northOffset = iconRotatesInTileSpace || textRotatesInTileSpace ?
+        getNorthOffset(bucket.getTileTransform(canonical), anchor.x, anchor.y) : 0;
+    const iconNorthOffset = iconRotatesInTileSpace ? northOffset : 0;
+    const textNorthOffset = textRotatesInTileSpace ? northOffset : 0;
+    const iconRotate = layer.layout.get('icon-rotate').evaluate(feature, {}, canonical) + iconNorthOffset;
+    const textRotate = layer.layout.get('text-rotate').evaluate(feature, {}, canonical) + textNorthOffset;
+    // Merged appearance bounds already include the `*-rotate` of every variant, so only the north offset is left to apply.
+    const iconCollisionRotate = iconCollisionBounds ? iconNorthOffset : iconRotate;
+    const textCollisionRotate = textCollisionBounds ? textNorthOffset : textRotate;
+
     let textOffset0 = 0;
     let textOffset1 = 0;
-    if (layer._unevaluatedLayout.getValue('text-radial-offset') === undefined) {
+    if (layer.getLayoutPropertyValue('text-radial-offset')!.value === undefined) {
         const evaluatedTextOffset = layer.layout.get('text-offset').evaluate(feature, {}, canonical);
         textOffset0 = evaluatedTextOffset[0] * ONE_EM;
         textOffset1 = evaluatedTextOffset[1] * ONE_EM;
@@ -1280,11 +1312,12 @@ function addSymbol(bucket: SymbolBucket,
                 verticalIconCircle = evaluateCircleCollisionFeature(verticallyShapedIcon);
             }
         } else {
-            const textRotation = layer.layout.get('text-rotate').evaluate(feature, {}, canonical);
-            const verticalTextRotation = textRotation + 90.0;
-            verticalTextBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, verticalShaping, textPadding, verticalTextRotation, textOffset, textCollisionBounds);
+            const verticalTextRotation = textRotate + 90.0;
+            const verticalTextCollisionRotate = textVerticalCollisionBounds ? textNorthOffset : verticalTextRotation;
+            const verticalIconCollisionRotate = iconVerticalCollisionBounds ? iconNorthOffset : verticalTextRotation;
+            verticalTextBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, verticalShaping, textPadding, verticalTextCollisionRotate, textOffset, textVerticalCollisionBounds!);
             if (verticallyShapedIcon) {
-                verticalIconBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, verticallyShapedIcon, iconPadding, verticalTextRotation, null, iconVerticalCollisionBounds);
+                verticalIconBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, verticallyShapedIcon, iconPadding, verticalIconCollisionRotate, null, iconVerticalCollisionBounds!);
             }
         }
     }
@@ -1295,23 +1328,20 @@ function addSymbol(bucket: SymbolBucket,
     // For more info check `updateVariableAnchors` in `draw_symbol.js` .
 
     if (shapedIcon) {
-        const iconRotate = layer.layout.get('icon-rotate').evaluate(feature, {}, canonical);
-        const iconQuads = getIconQuads(shapedIcon, iconRotate, isSDFIcon, hasIconTextFit, sizes.iconScaleFactor);
-        const verticalIconQuads = verticallyShapedIcon ? getIconQuads(verticallyShapedIcon, iconRotate, isSDFIcon, hasIconTextFit, sizes.iconScaleFactor) : undefined;
-        iconBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, shapedIcon, iconPadding, iconRotate, null, iconCollisionBounds);
+        const iconQuads = getIconQuads(shapedIcon, iconRotate, isSDFIcon, hasIconTextFit);
+        const verticalIconQuads = verticallyShapedIcon ? getIconQuads(verticallyShapedIcon, iconRotate, isSDFIcon, hasIconTextFit) : undefined;
+        iconBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, shapedIcon, iconPadding, iconCollisionRotate, null, iconCollisionBounds!);
         // Calculate maximum quads needed across layout icon and all appearance variants
         // to prevent vertex buffer overflow during appearance updates
         const maxQuadCount = calculateMaxIconQuadCount(bucket, iconQuads, verticalIconQuads,
-            layer.layout, feature, canonical, bucket.iconAtlasPositions,
+            feature, canonical, bucket.iconAtlasPositions!,
             hasIconTextFit, availableImages);
         numIconVertices = maxQuadCount * 4;
 
         const evaluatedIconSize = layer.layout.get('icon-size').evaluate(feature, {}, canonical, availableImages);
         const minZoomSize = sizes.compositeIconSizes ? sizes.compositeIconSizes[0].evaluate(feature, {}, canonical, availableImages) : 0;
         const maxZoomSize = sizes.compositeIconSizes ? sizes.compositeIconSizes[1].evaluate(feature, {}, canonical, availableImages) : 0;
-        // Vector image is already rasterized at iconScaleFactor, pass scaleFactor=1 to avoid double scaling in shader.
-        const iconScaleFactor = shapedIcon.imagePrimary.usvg ? 1 : sizes.iconScaleFactor;
-        const iconSizeData = packSizeForVertex(bucket.layerIds[0], bucket.iconSizeData, evaluatedIconSize, iconScaleFactor, minZoomSize, maxZoomSize);
+        const iconSizeData = packSizeForVertex(bucket.layerIds[0]!, bucket.iconSizeData, evaluatedIconSize, bucket.iconScaleFactor, minZoomSize, maxZoomSize);
 
         bucket.addSymbols(
             bucket.icon,
@@ -1369,24 +1399,22 @@ function addSymbol(bucket: SymbolBucket,
         const shaping = shapedTextOrientations.horizontal[justification];
 
         if (!textBoxIndex) {
-            key = murmur3(shaping.text);
+            key = murmur3(shaping!.text);
             // As a collision approximation, we can use either the vertical or any of the horizontal versions of the feature
             // We're counting on all versions having similar dimensions
             if (textAlongLine) {
-                textCircle = evaluateCircleCollisionFeature(shaping);
+                textCircle = evaluateCircleCollisionFeature(shaping!);
             } else {
-
-                const textRotate = layer.layout.get('text-rotate').evaluate(feature, {}, canonical);
-                textBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, shaping, textPadding, textRotate, textOffset, textCollisionBounds);
+                textBoxIndex = evaluateBoxCollisionFeature(collisionBoxArray, collisionFeatureAnchor, anchor, featureIndex, sourceLayerIndex, bucketIndex, shaping!, textPadding, textCollisionRotate, textOffset, textCollisionBounds!);
             }
         }
 
-        const singleLine = shaping.positionedLines.length === 1;
+        const singleLine = shaping!.positionedLines.length === 1;
         numHorizontalGlyphVertices += addTextVertices(
-            bucket, globe, anchor, shaping, imageMap, layer, textAlongLine, feature, textOffset, lineArray,
+            bucket, globe, anchor, shaping!, imageMap, layer, textAlongLine, feature, textOffset, lineArray,
             shapedTextOrientations.vertical ? WritingMode.horizontal : WritingMode.horizontalOnly,
             singleLine ? keys(shapedTextOrientations.horizontal) : [justification],
-            placedTextSymbolIndices, placedIconSymbolIndex, sizes, availableImages, canonical, bucket.symbolInstances.length, brightness);
+            placedTextSymbolIndices, placedIconSymbolIndex, sizes, availableImages, canonical, bucket.symbolInstances.length, textRotate, brightness);
 
         if (singleLine) {
             break;
@@ -1397,7 +1425,7 @@ function addSymbol(bucket: SymbolBucket,
         numVerticalGlyphVertices += addTextVertices(
             bucket, globe, anchor, shapedTextOrientations.vertical, imageMap, layer, textAlongLine, feature,
             textOffset, lineArray, WritingMode.vertical, ['vertical'], placedTextSymbolIndices,
-            verticalPlacedIconSymbolIndex, sizes, availableImages, canonical, bucket.symbolInstances.length, brightness);
+            verticalPlacedIconSymbolIndex, sizes, availableImages, canonical, bucket.symbolInstances.length, textRotate, brightness);
     }
 
     // Check if runtime collision circles should be used for any of the collision features.
@@ -1430,10 +1458,10 @@ function addSymbol(bucket: SymbolBucket,
         projectedAnchor.x,
         projectedAnchor.y,
         projectedAnchor.z,
-        placedTextSymbolIndices.right >= 0 ? placedTextSymbolIndices.right : -1,
-        placedTextSymbolIndices.center >= 0 ? placedTextSymbolIndices.center : -1,
-        placedTextSymbolIndices.left >= 0 ? placedTextSymbolIndices.left : -1,
-        placedTextSymbolIndices.vertical  >= 0 ? placedTextSymbolIndices.vertical : -1,
+        (placedTextSymbolIndices.right! >= 0 ? placedTextSymbolIndices.right : -1)!,
+        (placedTextSymbolIndices.center! >= 0 ? placedTextSymbolIndices.center : -1)!,
+        (placedTextSymbolIndices.left! >= 0 ? placedTextSymbolIndices.left : -1)!,
+        (placedTextSymbolIndices.vertical!  >= 0 ? placedTextSymbolIndices.vertical : -1)!,
         placedIconSymbolIndex,
         verticalPlacedIconSymbolIndex,
         key,
@@ -1467,15 +1495,15 @@ function anchorIsTooClose(bucket: SymbolBucket, text: string, repeatDistance: nu
         compareText[text] = [];
     } else {
         const otherAnchors = compareText[text];
-        for (let k = otherAnchors.length - 1; k >= 0; k--) {
-            if (anchor.dist(otherAnchors[k]) < repeatDistance) {
+        for (let k = otherAnchors!.length - 1; k >= 0; k--) {
+            if (anchor.dist(otherAnchors![k]!) < repeatDistance) {
                 // If it's within repeatDistance of one anchor, stop looking
                 return true;
             }
         }
     }
     // If anchor is not within repeatDistance of any other anchor, add to array
-    compareText[text].push(anchor);
+    compareText[text]!.push(anchor);
     return false;
 }
 
@@ -1483,7 +1511,6 @@ function calculateMaxIconQuadCount(
     bucket: SymbolBucket,
     iconQuads: Array<SymbolQuad>,
     verticalIconQuads: Array<SymbolQuad> | undefined,
-    layout: PossiblyEvaluated<LayoutProps>,
     feature: SymbolFeature,
     canonical: CanonicalTileID,
     imagePositions: ImagePositionMap,
@@ -1491,7 +1518,7 @@ function calculateMaxIconQuadCount(
     availableImages: ImageId[],
 ): number {
     const symbolLayer = bucket.layers[0];
-    const appearances = symbolLayer.appearances;
+    const appearances = symbolLayer!.appearances;
 
     // Start with the layout icon quad count
     let maxQuadCount = iconQuads.length;
@@ -1505,15 +1532,12 @@ function calculateMaxIconQuadCount(
         return maxQuadCount;
     }
 
-    const [iconSizeScaleRangeMin, iconSizeScaleRangeMax] = layout.get('icon-size-scale-range');
-    const iconScaleFactor = clamp(1, iconSizeScaleRangeMin, iconSizeScaleRangeMax);
-
     // Check each appearance that has an icon to find maximum quad count needed.
     // The image variant is recomputed (rather than reused) because imagePositions is keyed by the
     // stringified sized icon, so we need getAppearanceImagePosition's exact same resolution here.
     for (const appearance of appearances) {
         if (appearance.hasLayoutProperty('icon-image')) {
-            const imagePosition = getAppearanceImagePosition(bucket, symbolLayer, appearance, feature, canonical, imagePositions, iconScaleFactor, availableImages);
+            const imagePosition = getAppearanceImagePosition(bucket, symbolLayer!, appearance, feature, canonical, imagePositions, availableImages);
             if (imagePosition) {
                 maxQuadCount = Math.max(maxQuadCount, getIconQuadsNumber(imagePosition, hasIconTextFit));
             }

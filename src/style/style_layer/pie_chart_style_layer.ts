@@ -5,7 +5,7 @@ import ProgramConfiguration from '../../data/program_configuration';
 import PieChartBucket from '../../data/bucket/pie_chart_bucket';
 import Point from '@mapbox/point-geometry';
 
-import type {Transitionable, Transitioning, Layout, PossiblyEvaluated, ConfigOptions} from '../properties';
+import type {PossiblyEvaluated, ConfigOptions} from '../properties';
 import type {Bucket, BucketParameters} from '../../data/bucket';
 import type {LayoutProps, PaintProps} from './pie_chart_style_layer_properties';
 import type {LayerSpecification} from '../../style-spec/types';
@@ -25,14 +25,10 @@ const filterPaintProps = (property: string): boolean => property !== PIE_CHART_C
 const NO_TRANSLATE = new Point(0, 0);
 
 class PieChartStyleLayer extends StyleLayer {
-    override type: 'pie-chart';
+    override type!: 'pie-chart';
 
-    override _unevaluatedLayout: Layout<LayoutProps>;
-    override layout: PossiblyEvaluated<LayoutProps>;
-
-    override _transitionablePaint: Transitionable<PaintProps>;
-    override _transitioningPaint: Transitioning<PaintProps>;
-    override paint: PossiblyEvaluated<PaintProps>;
+    override layout!: PossiblyEvaluated<LayoutProps>;
+    override paint!: PossiblyEvaluated<PaintProps>;
 
     constructor(layer: LayerSpecification, scope: string, lut: LUT | null, options?: ConfigOptions | null) {
         const properties = {

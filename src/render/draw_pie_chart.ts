@@ -28,7 +28,7 @@ export default function drawPieCharts(
     const isGlobeProjection = tr.projection.name === 'globe';
 
     for (let i = 0; i < coords.length; i++) {
-        const coord = coords[i];
+        const coord = coords[i]!;
         const tile = sourceCache.getTile(coord);
         const bucket = tile.getBucket(layer) as PieChartBucket;
         if (!bucket || bucket.isEmpty()) continue;

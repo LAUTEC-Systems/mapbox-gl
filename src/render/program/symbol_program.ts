@@ -20,6 +20,8 @@ export type SymbolUniformsType = {
     ['u_rotate_symbol']: Uniform1i;
     ['u_aspect_ratio']: Uniform1f;
     ['u_fade_change']: Uniform1f;
+    ['u_now']: Uniform1i;
+    ['u_fade_duration']: Uniform1f;
     ['u_matrix']: UniformMatrix4f;
     ['u_label_plane_matrix']: UniformMatrix4f;
     ['u_coord_matrix']: UniformMatrix4f;
@@ -41,6 +43,7 @@ export type SymbolUniformsType = {
     ['u_tile_matrix']: UniformMatrix4f;
     ['u_up_vector']: Uniform3f;
     ['u_ecef_origin']: Uniform3f;
+    ['u_projected_pos_on_viewport']: Uniform1i;
     ['u_is_halo']: Uniform1i;
     ['u_icon_transition']: Uniform1f;
     ['u_color_adj_mat']: UniformMatrix4f;
@@ -72,10 +75,11 @@ export type SymbolDefinesType =
     | 'COLOR_ADJUSTMENT'
     | 'ICON_TRANSITION'
     | 'PITCH_WITH_MAP_TERRAIN'
-    | 'PROJECTED_POS_ON_VIEWPORT'
     | 'RENDER_TEXT_AND_SYMBOL'
     | 'Z_OFFSET'
-    | 'APPLY_LUT_ON_GPU';
+    | 'APPLY_LUT_ON_GPU'
+    | 'GLOBAL_PLACEMENT_FADE'
+    | 'LEGACY_PLACEMENT_FADE';
 
 const symbolUniforms = (context: Context): SymbolUniformsType => ({
     'u_is_size_zoom_constant': new Uniform1i(context),
@@ -86,6 +90,8 @@ const symbolUniforms = (context: Context): SymbolUniformsType => ({
     'u_rotate_symbol': new Uniform1i(context),
     'u_aspect_ratio': new Uniform1f(context),
     'u_fade_change': new Uniform1f(context),
+    'u_now': new Uniform1i(context),
+    'u_fade_duration': new Uniform1f(context),
     'u_matrix': new UniformMatrix4f(context),
     'u_label_plane_matrix': new UniformMatrix4f(context),
     'u_coord_matrix': new UniformMatrix4f(context),
@@ -107,6 +113,7 @@ const symbolUniforms = (context: Context): SymbolUniformsType => ({
     'u_tile_matrix': new UniformMatrix4f(context),
     'u_up_vector': new Uniform3f(context),
     'u_ecef_origin': new Uniform3f(context),
+    'u_projected_pos_on_viewport': new Uniform1i(context),
     'u_is_halo': new Uniform1i(context),
     'u_icon_transition': new Uniform1f(context),
     'u_color_adj_mat': new UniformMatrix4f(context),
@@ -168,6 +175,8 @@ const symbolUniformValues = (
         'u_rotate_symbol': +rotateInShader,
         'u_aspect_ratio': transform.width / transform.height,
         'u_fade_change': painter.options.fadeDuration ? painter.symbolFadeChange : 1,
+        'u_now': Math.round(painter.now) | 0,
+        'u_fade_duration': painter.options.fadeDuration,
         'u_matrix': matrix,
         'u_label_plane_matrix': labelPlaneMatrix,
         'u_coord_matrix': glCoordMatrix,
@@ -187,14 +196,15 @@ const symbolUniformValues = (
         'u_ecef_origin': [0, 0, 0] as [number, number, number],
         'u_tile_matrix': identityMatrix,
         'u_up_vector': [0, -1, 0] as [number, number, number],
-        'u_color_adj_mat': colorAdjustmentMatrix,
+        'u_projected_pos_on_viewport': 0,
+        'u_color_adj_mat': colorAdjustmentMatrix!,
         'u_icon_transition': transition ? transition : 0.0,
         'u_gamma_scale': isSDF ? (pitchWithMap ? painter.transform.getCameraToCenterDistance(projection) * Math.cos(painter.terrain ? 0 : painter.transform._pitch) : 1) : 0,
         'u_device_pixel_ratio': browser.devicePixelRatio,
         'u_is_halo': +isHalo,
         'u_scale_factor': scaleFactor ? scaleFactor : 1.0,
         'u_ground_shadow_factor': groundShadowFactor,
-        'u_inv_matrix': mat4.invert(mat4.create(), labelPlaneMatrix),
+        'u_inv_matrix': mat4.invert(mat4.create(), labelPlaneMatrix)!,
         'u_normal_scale': normalScale,
         'u_lutTexture': TextureSlots.LUT,
         // Defaults for u_spp_* — overwritten per draw call in drawSymbolElements().

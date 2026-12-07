@@ -29,7 +29,7 @@ const identity = mat4.identity(new Float32Array(16));
 export default class Projection {
     name: string;
     wrap: boolean;
-    conic: boolean;
+    conic!: boolean;
     requiresDraping: boolean;
     supportsWorldCopies: boolean;
     supportsTerrain: boolean;
@@ -73,6 +73,15 @@ export default class Projection {
 
     locationPoint(tr: Transform, lngLat: LngLat, altitude?: number, terrain: boolean = true): Point {
         return tr._coordinatePoint(tr.locationCoordinate(lngLat, altitude), terrain);
+    }
+
+    /**
+     * Screen position of the globe center. Under pitch the camera orbits the surface
+     * point under the view center, so the globe center moves away from it.
+     * Returns `null` for non-globe projections.
+     */
+    globeCenterToScreenPoint(tr: Transform): Point | null {
+        return null;
     }
 
     pixelsPerMeter(lat: number, worldSize: number): number {

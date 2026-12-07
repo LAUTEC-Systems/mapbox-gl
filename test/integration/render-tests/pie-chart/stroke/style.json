@@ -1,5 +1,5 @@
 {
-  "_comment": "Renders a 3-slice pie chart with black outer stroke and divider lines between slices",
+  "description": "Renders a 3-slice pie chart with black outer stroke and divider lines between slices",
   "version": 8,
   "metadata": {
     "test": {

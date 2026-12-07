@@ -1,5 +1,5 @@
 {
-  "_comment": "Renders a 4-slice pie chart where slices 1 and 3 are invisible; dividers should still appear at all sector boundaries including those adjacent to invisible slices",
+  "description": "Renders a 4-slice pie chart where slices 1 and 3 are invisible; dividers should still appear at all sector boundaries including those adjacent to invisible slices",
   "version": 8,
   "metadata": {
     "test": {

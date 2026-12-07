@@ -2,7 +2,7 @@ import earcut from 'earcut';
 import classifyRings from '../../util/classify_rings';
 import assert from '../../style-spec/util/assert';
 import {register} from '../../util/web_worker_transfer';
-import loadGeometry from '../load_geometry';
+import {loadRenderGeometry} from '../load_geometry';
 import toEvaluationFeature from '../evaluation_feature';
 import EvaluationParameters from '../../style/evaluation_parameters';
 import TriangleGridIndex from '../../util/triangle_grid_index';
@@ -38,7 +38,7 @@ class ClipBucket implements Bucket {
 
     footprints: Array<Footprint>;
 
-    worldview: string;
+    worldview: string | undefined;
     hasAppearances: boolean | null;
 
     constructor(options: BucketParameters<ClipStyleLayer>) {
@@ -74,11 +74,12 @@ class ClipBucket implements Bucket {
     populate(features: Array<IndexedFeature>, options: PopulateParameters, canonical: CanonicalTileID, tileTransform: TileTransform) {
         const bucketFeatures: BucketFeature[] = [];
 
+        const globalProperties = new EvaluationParameters(this.zoom, {worldview: this.worldview, activeFloors: options.activeFloors});
         for (const {feature, id, index, sourceLayerIndex} of features) {
-            const needGeometry = this.layers[0]._featureFilter.needGeometry;
+            const needGeometry = this.layers[0]!._featureFilter.needGeometry;
             const evaluationFeature = toEvaluationFeature(feature, needGeometry);
 
-            if (!this.layers[0]._featureFilter.filter(new EvaluationParameters(this.zoom, {worldview: this.worldview, activeFloors: options.activeFloors}), evaluationFeature, canonical))
+            if (!this.layers[0]!._featureFilter.filter(globalProperties, evaluationFeature, canonical))
                 continue;
 
             const bucketFeature: BucketFeature = {
@@ -87,7 +88,7 @@ class ClipBucket implements Bucket {
                 type: feature.type,
                 sourceLayerIndex,
                 index,
-                geometry: needGeometry ? evaluationFeature.geometry : loadGeometry(feature, canonical, tileTransform),
+                geometry: loadRenderGeometry(feature, evaluationFeature, needGeometry, canonical, tileTransform),
                 patterns: {}
             };
 
@@ -98,8 +99,7 @@ class ClipBucket implements Bucket {
             const {geometry, index, sourceLayerIndex} = bucketFeature;
 
             this.addFeature(bucketFeature, geometry, index, canonical, {}, options.availableImages, options.brightness);
-            const feature = features[index].feature;
-            options.featureIndex.insert(feature, geometry, index, sourceLayerIndex, this.index);
+            options.featureIndex.insert(geometry, index, sourceLayerIndex, this.index);
         }
     }
 
@@ -139,25 +139,23 @@ class ClipBucket implements Bucket {
                 }
 
                 for (let i = 0; i < ring.length; i++) {
-                    flattened.push(ring[i].x);
-                    flattened.push(ring[i].y);
-                    points.push(ring[i]);
+                    flattened.push(ring[i]!.x);
+                    flattened.push(ring[i]!.y);
+                    points.push(ring[i]!);
 
-                    min.x = Math.min(min.x, ring[i].x);
-                    min.y = Math.min(min.y, ring[i].y);
-                    max.x = Math.max(max.x, ring[i].x);
-                    max.y = Math.max(max.y, ring[i].y);
+                    min.x = Math.min(min.x, ring[i]!.x);
+                    min.y = Math.min(min.y, ring[i]!.y);
+                    max.x = Math.max(max.x, ring[i]!.x);
+                    max.y = Math.max(max.y, ring[i]!.y);
                 }
             }
 
-            // earcut library lacks proper type definitions
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-call
-            const indices = earcut(flattened, holeIndices) as number[];
+            const indices = new Uint32Array(earcut(flattened, holeIndices));
             assert(indices.length % 3 === 0);
 
             const grid = new TriangleGridIndex(points, indices, 8, 256);
             this.footprints.push({
-                vertices: points,
+                vertices: new Float64Array(flattened),
                 indices,
                 grid,
                 min,

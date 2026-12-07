@@ -6,11 +6,12 @@
       "height": 256,
       "width": 256,
       "globalPlacement": true,
+      "collisionDebug": true,
       "operations": [
         ["waitFrameReady", 30]
       ],
       "skip-test": [
-        {"platform-tag-contains": "native", "reason": "Not yet implemented"}
+        {"platform-tag-contains": "native", "reason": "not-implemented: in gl-native"}
       ]
     }
   },

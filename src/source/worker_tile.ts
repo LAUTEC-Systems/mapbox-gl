@@ -3,6 +3,7 @@ import {performSymbolLayout, postRasterizationSymbolLayout, type SymbolBucketDat
 import {CollisionBoxArray} from '../data/array_types';
 import DictionaryCoder from '../util/dictionary_coder';
 import SymbolBucket from '../data/bucket/symbol_bucket';
+import {waitForRTL} from '../symbol/rtl_text';
 import LineBucket from '../data/bucket/line_bucket';
 import FillBucket from '../data/bucket/fill_bucket';
 import FillExtrusionBucket from '../data/bucket/fill_extrusion_bucket';
@@ -44,6 +45,8 @@ import type {PromoteIdSpecification} from '../style-spec/types';
 import type {TileTransform} from '../geo/projection/tile_transform';
 import type {LUT} from "../util/lut";
 import type {GlyphMap} from '../render/glyph_manager';
+import type {LocalGlyphRasterizer} from '../render/local_glyph_rasterizer';
+import type {StyleGlyphs} from '../style/style_glyph';
 import type {ImagePositionMap} from '../render/image_atlas';
 import type {ImageRasterizationTasks} from '../render/image_manager';
 import type {StringifiedImageId} from '../style-spec/expression/types/image_id';
@@ -105,6 +108,7 @@ class WorkerTile {
     source: string;
     scope: string;
     promoteId: PromoteIdSpecification | null | undefined;
+    stableIdField: 'id' | null;
     overscaling: number;
     showCollisionBoxes: boolean;
     showElevationIdDebug: boolean;
@@ -124,25 +128,25 @@ class WorkerTile {
     brightness: number;
     scaleFactor: number;
     indoor: IndoorTileOptions | null;
-    maxUniformBufferBindings: number | null | undefined;
     maxUniformBlockSizeDwords: number | null | undefined;
+    localGlyphs?: LocalGlyphRasterizer;
 
     status!: 'parsing' | 'done';
     data!: VectorTile;
     collisionBoxArray!: CollisionBoxArray;
 
-    abort!: () => void | null | undefined;
+    abort!: (() => void) | null | undefined;
     reloadCallback?: WorkerSourceVectorTileCallback | null | undefined;
     vectorTile!: VectorTile;
     rasterizeTask: AbortController | null | undefined;
 
     constructor(params: WorkerSourceVectorTileRequest) {
-        this.tileID = new OverscaledTileID(params.tileID.overscaledZ, params.tileID.wrap, params.tileID.canonical.z, params.tileID.canonical.x, params.tileID.canonical.y);
+        this.tileID = new OverscaledTileID(params.tileID!.overscaledZ, params.tileID!.wrap, params.tileID!.canonical.z, params.tileID!.canonical.x, params.tileID!.canonical.y);
         this.tileZoom = params.tileZoom;
         this.uid = params.uid;
         this.zoom = params.zoom;
         this.lut = params.lut;
-        this.canonical = params.tileID.canonical;
+        this.canonical = params.tileID!.canonical;
         this.pixelRatio = params.pixelRatio;
         this.tileSize = params.tileSize;
         this.source = params.source;
@@ -150,16 +154,17 @@ class WorkerTile {
         this.overscaling = this.tileID.overscaleFactor();
         this.showCollisionBoxes = params.showCollisionBoxes;
         this.showElevationIdDebug = params.showElevationIdDebug;
-        this.collectResourceTiming = params.request ? params.request.collectResourceTiming : false;
+        this.collectResourceTiming = (params.request ? params.request.collectResourceTiming : false)!;
         this.promoteId = params.promoteId;
+        this.stableIdField = params.stableIdField || null;
         this.renderSourceType = params.renderSourceType;
         this.frcCoverage = params.frcCoverage || null;
         this.elevation = params.elevation || null;
         this.crossSourceElevationEnabled = !!params.crossSourceElevationEnabled;
         this.terrainEnabled = !!params.terrainEnabled;
         this.deferRoadStructure = false;
-        this.tileTransform = tileTransform(params.tileID.canonical, params.projection);
-        this.projection = params.projection;
+        this.tileTransform = tileTransform(params.tileID!.canonical, params.projection!);
+        this.projection = params.projection!;
         this.worldview = params.worldview;
         this.localizableLayerIds = params.localizableLayerIds;
         this.brightness = params.brightness;
@@ -167,7 +172,7 @@ class WorkerTile {
         this.tessellationStep = params.tessellationStep;
         this.scaleFactor = params.scaleFactor;
         this.worldview = params.worldview;
-        this.indoor = params.indoor;
+        this.indoor = params.indoor!;
     }
 
     // Whether a layer would actually produce a bucket for this tile. Used to avoid
@@ -177,7 +182,6 @@ class WorkerTile {
         if (this.renderSourceType === RenderSourceType.Symbol && layer.type !== 'symbol') return false;
         if (this.renderSourceType === RenderSourceType.FillExtrusion && layer.type !== 'fill-extrusion') return false;
         if (this.renderSourceType === RenderSourceType.Other && (layer.type === 'symbol' || layer.type === 'fill-extrusion')) return false;
-        if (this.renderSourceType === RenderSourceType.HdRoadElevation) return false;
         if (layer.minzoom && this.zoom < Math.floor(layer.minzoom)) return false;
         if (layer.maxzoom && this.zoom >= layer.maxzoom) return false;
         if (layer.visibility === 'none') return false;
@@ -195,8 +199,8 @@ class WorkerTile {
             let needsHD = !!this.indoor || !!this.frcCoverage; // Indoor needs HD.parseActiveFloors; FRC needs HD.attachExtension
             let needsStandard = false;
             for (const sourceLayerId in layerFamilies || {}) {
-                for (const family of layerFamilies[sourceLayerId]) {
-                    const layer = family[0];
+                for (const family of layerFamilies![sourceLayerId]!) {
+                    const layer = family[0]!;
                     // Layers that won't actually parse for this tile shouldn't force a
                     // module load. The same predicate is applied inside `_parseAfterHD`.
                     if (!this.isLayerActiveForTile(layer)) continue;
@@ -240,7 +244,7 @@ class WorkerTile {
         // we initially reserve space for a 256x256 atlas, but trim it after processing all line features
         const lineAtlas = new LineAtlas(256, 256);
 
-        const options: PopulateParameters = {
+        const options: PopulateParameters & {brightness: number} = {
             featureIndex,
             iconDependencies: new Map(),
             patternDependencies: new Map(),
@@ -263,30 +267,6 @@ class WorkerTile {
 
         const asyncBucketLoads: Promise<unknown>[] = [];
         const layerFamilies = layerIndex.familiesBySource[this.source];
-
-        // Dedicated elevation provider tiles only extract hd_road_elevation features
-        // for the main-thread snapshot; they must not run the feature-source bucket path.
-        if (this.renderSourceType === RenderSourceType.HdRoadElevation) {
-            const parsedElevationFeatures = HD.parseElevationFeatures ?
-                (HD.parseElevationFeatures(data, this.canonical) || []) :
-                [];
-            const glyphAtlas = new GlyphAtlas({});
-            this.status = 'done';
-            callback(null, {
-                buckets: [],
-                containsHdExt: false,
-                containsStandardExt: false,
-                featureIndex,
-                collisionBoxArray: this.collisionBoxArray,
-                glyphAtlasImage: glyphAtlas.image,
-                lineAtlas,
-                imageAtlas: null,
-                brightness: this.brightness,
-                parsedElevationFeatures,
-            });
-            PerformanceUtils.endMeasure(m, [["tileID", this.tileID.toString()], ["source", this.source]]);
-            return;
-        }
 
         // Defer configured coverage source layers when HD coverage hasn't resolved yet.
         // When coverage arrives, tiles are reparsed with coverageFrcMask set,
@@ -315,15 +295,15 @@ class WorkerTile {
             let anyOtherLayers = false;
             let any3DLayer = false;
 
-            for (const family of layerFamilies[sourceLayerId]) {
-                if (family[0].type === 'symbol') {
+            for (const family of layerFamilies[sourceLayerId]!) {
+                if (family[0]!.type === 'symbol') {
                     anySymbolLayers = true;
-                } else if (family[0].type === 'fill-extrusion') {
+                } else if (family[0]!.type === 'fill-extrusion') {
                     anyFillExtrusionLayers = true;
                 } else {
                     anyOtherLayers = true;
                 }
-                if (family[0].is3D() && family[0].type !== 'model') {
+                if (family[0]!.is3D() && family[0]!.type !== 'model') {
                     any3DLayer = true;
                 }
             }
@@ -397,8 +377,8 @@ class WorkerTile {
                 options.elevationFeatures = HD.parseElevationFeatures(data, this.canonical);
             }
 
-            for (const family of layerFamilies[sourceLayerId]) {
-                const layer = family[0];
+            for (const family of layerFamilies[sourceLayerId]!) {
+                const layer = family[0]!;
 
                 if (this.extraShadowCaster && (!layer.is3D() || layer.type === 'model')) {
                     // avoid to spend resources in 2D layers or 3D model layers (trees) for extra shadow casters
@@ -421,11 +401,11 @@ class WorkerTile {
                 const bucketIndex = featureIndex.bucketLayerIDs.length;
                 featureIndex.bucketLayerIDs.push(family.map((l) => makeFQID(l.id, l.scope)));
 
-                const processBucket = () => {
+                const processBucket = (): Promise<void> | void => {
                     // Recalculate right before populate: `family` layers are shared across tiles and recalculate
                     // mutates their zoom-dependent layout in place. On the async prepare() path another tile could
                     // otherwise recalculate at a different zoom in between, giving wrong zoom-stepped values (e.g. model-id).
-                    recalculateLayers(family, this.zoom, options.brightness, availableImages, this.worldview, options.activeFloors);
+                    recalculateLayers(family, this.zoom, options.brightness, availableImages, this.worldview!, options.activeFloors);
                     const styleLayer: StyleLayer = layer;
                     assert(styleLayer.createBucket);
                     const bucket: Bucket = buckets[layer.id] = styleLayer.createBucket({
@@ -443,10 +423,9 @@ class WorkerTile {
                         projection: this.projection.spec,
                         tessellationStep: this.tessellationStep,
                         styleDefinedModelURLs: availableModels,
-                        worldview: this.worldview,
+                        worldview: this.worldview!,
                         localizable,
                         availableImages,
-                        maxUniformBufferBindings: this.maxUniformBufferBindings,
                         maxUniformBlockSizeDwords: this.maxUniformBlockSizeDwords
                     });
 
@@ -460,6 +439,10 @@ class WorkerTile {
                     if (HD.attachExtension) HD.attachExtension(bucket, this.frcCoverage ? this.frcCoverage.sourceLayers : null);
 
                     bucket.populate(features, options, this.tileID.canonical, this.tileTransform);
+
+                    // Shaping happens in populate, so load RTL support and populate again
+                    const rtlLoading = bucket instanceof SymbolBucket && bucket.hasRTLText && waitForRTL();
+                    if (rtlLoading) return rtlLoading.then(processBucket);
                 };
 
                 // Only module-relevant layers go through the async prepare() path; everything
@@ -467,7 +450,8 @@ class WorkerTile {
                 if (layer.mayUse('HD') || layer.mayUse('Standard')) {
                     asyncBucketLoads.push(layer.prepare().then(() => processBucket()));
                 } else {
-                    processBucket();
+                    const loading = processBucket();
+                    if (loading) asyncBucketLoads.push(loading);
                 }
             }
         }
@@ -475,6 +459,13 @@ class WorkerTile {
         const prepareTile = () => {
             lineAtlas.trim();
             const hasTunnelGeometry = !!(options.elevationFeatures && options.elevationFeatures.some((feature) => feature.heightRange.min < 0.0));
+
+            // While cross-source elevation is on, always report a parsed sidecar (`[]` if none);
+            // ingest treats `undefined` as not-yet-parsed.
+            let elevationSidecar = options.elevationFeatures;
+            if (this.crossSourceElevationEnabled && HD.parseElevationFeatures) {
+                elevationSidecar = elevationSidecar || HD.parseElevationFeatures(data, this.canonical) || [];
+            }
 
             let error: Error | null | undefined;
             let glyphMap: GlyphMap;
@@ -493,7 +484,6 @@ class WorkerTile {
                     const m = PerformanceUtils.beginMeasure('parseTile2');
                     this.status = 'done';
                     const transferredBuckets = Object.values(buckets).filter(b => !b.isEmpty());
-                    const elevationSidecar = options.elevationFeatures;
                     callback(null, {
                         buckets: transferredBuckets,
                         containsHdExt: anyBucketRequiresHD(transferredBuckets),
@@ -527,9 +517,9 @@ class WorkerTile {
                     for (const key in buckets) {
                         const bucket = buckets[key];
                         if (bucket instanceof SymbolBucket) {
-                            recalculateLayers(bucket.layers, this.zoom, options.brightness, availableImages, this.worldview, options.activeFloors);
+                            recalculateLayers(bucket.layers, this.zoom, options.brightness, availableImages, this.worldview!, options.activeFloors);
                             const layer = bucket.layers[0];
-                            const frc = symbolFrcCoverageForLayer(this.frcCoverage, this.source, layer.sourceLayer);
+                            const frc = symbolFrcCoverageForLayer(this.frcCoverage, this.source, layer!.sourceLayer!);
                             symbolLayoutData[key] = performSymbolLayout(
                                 bucket,
                                 glyphMap,
@@ -538,10 +528,9 @@ class WorkerTile {
                                 iconPositions,
                                 this.tileID.canonical,
                                 this.tileZoom,
-                                this.scaleFactor,
                                 this.pixelRatio,
                                 iconRasterizationTasks,
-                                this.worldview,
+                                this.worldview!,
                                 availableImages,
                                 frc.frcMask,
                                 frc.polygons,
@@ -554,9 +543,9 @@ class WorkerTile {
                     if (iconRasterizationTasks.size || patternRasterizationTasks.size) {
                         this.rasterizeTask = actor.sendCancelable('rasterizeImages', {scope: this.scope, iconTasks: iconRasterizationTasks, patternTasks: patternRasterizationTasks}, {}, (err, rasterizedImages) => {
                             if (!err) {
-                                for (const [id, data] of rasterizedImages.entries()) {
-                                    if (iconMap.has(id)) iconMap.set(id, Object.assign(iconMap.get(id), {data}));
-                                    if (patternMap.has(id)) patternMap.set(id, Object.assign(patternMap.get(id), {data}));
+                                for (const [id, data] of rasterizedImages!.entries()) {
+                                    if (iconMap.has(id)) iconMap.set(id, Object.assign(iconMap.get(id)!, {data}));
+                                    if (patternMap.has(id)) patternMap.set(id, Object.assign(patternMap.get(id)!, {data}));
                                 }
                             }
                             postRasterizationLayout(symbolLayoutData, glyphAtlas, m, imageVersions);
@@ -575,7 +564,6 @@ class WorkerTile {
                 const hasSymbolLayout = Object.keys(symbolLayoutData).length > 0;
 
                 // If no images and no symbol layout, we can complete synchronously
-                const elevationSidecar = options.elevationFeatures;
                 if (!hasImages && !hasSymbolLayout) {
                     this.status = 'done';
                     const transferredBuckets = Object.values(buckets).filter(b => !b.isEmpty());
@@ -604,12 +592,12 @@ class WorkerTile {
                     for (const key in buckets) {
                         const bucket = buckets[key];
                         if (key in symbolLayoutData) {
-                            postRasterizationSymbolLayout(bucket as SymbolBucket, symbolLayoutData[key], this.showCollisionBoxes, availableImages, this.tileID.canonical, this.tileZoom, this.projection, this.brightness, iconMap, positions);
-                        } else if (bucket.hasPattern &&
+                            postRasterizationSymbolLayout(bucket as SymbolBucket, symbolLayoutData[key]!, this.showCollisionBoxes, availableImages, this.tileID.canonical, this.tileZoom, this.projection, this.brightness, iconMap, positions, this.stableIdField);
+                        } else if (bucket!.hasPattern &&
                             (bucket instanceof LineBucket ||
                                 bucket instanceof FillBucket ||
                                 bucket instanceof FillExtrusionBucket)) {
-                            recalculateLayers(bucket.layers, this.zoom, options.brightness, availableImages, this.worldview, options.activeFloors);
+                            recalculateLayers(bucket.layers, this.zoom, options.brightness, availableImages, this.worldview!, options.activeFloors);
                             const imagePositions: SpritePositions = Object.fromEntries(positions.patternPositions);
                             bucket.addFeatures(options, this.tileID.canonical, imagePositions, availableImages, this.tileTransform, this.brightness);
                         }
@@ -626,7 +614,7 @@ class WorkerTile {
                         hasTunnelGeometry,
                         glyphAtlasImage: glyphAtlas.image,
                         lineAtlas,
-                        imageAtlas: imageAtlasForTransfer,
+                        imageAtlas: imageAtlasForTransfer!,
                         brightness: options.brightness,
                         hasDeferredRoadStructure: this.deferRoadStructure,
                         frcCoveragePolygons,
@@ -644,7 +632,11 @@ class WorkerTile {
                     const variantCache = new Map<StringifiedImageVariant, ImageVariant>();
                     const sortedIcons = sortImagesMap(iconMap, variantCache);
                     const sortedPatterns = sortImagesMap(patternMap, variantCache);
-                    const descriptor = new AtlasContentDescriptor(sortedIcons, sortedPatterns, imageVersions, this.lut, this.scope, variantCache);
+                    const mapAlignedIcons = Object.keys(symbolLayoutData).some((key) => {
+                        const layer = (buckets[key] as SymbolBucket).layers[0]!;
+                        return layer.layout.get('icon-pitch-alignment') === 'map' && symbolLayoutData[key]!.featureData.some((data) => !!data.iconPrimary);
+                    });
+                    const descriptor = new AtlasContentDescriptor(sortedIcons, sortedPatterns, imageVersions!, this.lut, this.scope, variantCache, mapAlignedIcons);
 
                     actor.send('checkAtlasCache', {descriptor, scope: this.scope})
                         .then((cachedPositions) => {
@@ -655,7 +647,7 @@ class WorkerTile {
                                 imageAtlasForTransfer = new ImageAtlasReference(cachedPositions.sourceHash);
                                 positions = cachedPositions;
                             } else {
-                                const imageAtlas = new ImageAtlas(iconMap, patternMap, this.lut, imageVersions, this.scope);
+                                const imageAtlas = new ImageAtlas(iconMap, patternMap, this.lut, imageVersions, this.scope, mapAlignedIcons);
                                 imageAtlasForTransfer = imageAtlas;
                                 positions = imageAtlas;
                             }
@@ -664,7 +656,7 @@ class WorkerTile {
                         })
                         .catch((err: Error) => {
                             if (err.name !== 'AbortError') warnOnce(`[Worker] Error checking atlas cache: ${err.message}`);
-                            const imageAtlas = new ImageAtlas(iconMap, patternMap, this.lut, imageVersions, this.scope);
+                            const imageAtlas = new ImageAtlas(iconMap, patternMap, this.lut, imageVersions, this.scope, mapAlignedIcons);
                             completeBucketProcessing(imageAtlas, imageAtlas);
                         });
                 } else {
@@ -680,11 +672,21 @@ class WorkerTile {
 
             if (!this.extraShadowCaster) {
                 const stacks = mapObject(options.glyphDependencies, (glyphs) => Object.keys(glyphs).map(Number));
+                // Request from the main thread only the glyphs this worker can't rasterize itself
+                const localIds: Record<string, number[]> = {};
+                if (this.localGlyphs) {
+                    for (const stack in stacks) {
+                        localIds[stack] = stacks[stack]!.filter((id) => this.localGlyphs!.supports(id));
+                        stacks[stack] = stacks[stack]!.filter((id) => !this.localGlyphs!.supports(id));
+                    }
+                }
+                const localGlyphs: Record<string, StyleGlyphs> = {};
                 if (Object.keys(stacks).length) {
                     actor.send('getGlyphs', {uid: this.uid, stacks}, {metadata: taskMetadata})
                         .then((result: GlyphMap) => {
                             if (!error) {
                                 glyphMap = result;
+                                for (const stack in localGlyphs) Object.assign(glyphMap[stack]!.glyphs!, localGlyphs[stack]!);
                                 maybePrepare();
                             }
                         })
@@ -700,8 +702,8 @@ class WorkerTile {
 
                 imageVersions = new Map();
 
-                const icons = Array.from(options.iconDependencies.keys()).map((id) => ImageId.parse(id));
-                const patterns = Array.from(options.patternDependencies.keys()).map((id) => ImageId.parse(id));
+                const icons = Array.from(options.iconDependencies.keys()).map((id) => ImageId.parse(id)!);
+                const patterns = Array.from(options.patternDependencies.keys()).map((id) => ImageId.parse(id)!);
                 if (icons.length || patterns.length) {
                     actor.send('getImages', {icons, patterns, source: this.source, scope: this.scope, tileID: this.tileID}, {metadata: taskMetadata})
                         .then((getImagesResult) => {
@@ -727,6 +729,12 @@ class WorkerTile {
                     iconRasterizationTasks = new Map();
                     patternRasterizationTasks = new Map();
                 }
+
+                // Rasterize local glyphs while the main thread handles the requests above
+                for (const stack in localIds) {
+                    const glyphs: StyleGlyphs = localGlyphs[stack] = {};
+                    for (const id of localIds[stack]!) glyphs[id] = this.localGlyphs!.draw(stack, id);
+                }
             }
 
             if (HD.postprocessTile) HD.postprocessTile({buckets, data, sourceLayerCoder, canonical: this.tileID.canonical, options});
@@ -749,15 +757,16 @@ class WorkerTile {
         this.scaleFactor = params.scaleFactor;
         this.showCollisionBoxes = params.showCollisionBoxes;
         this.showElevationIdDebug = params.showElevationIdDebug;
-        this.projection = params.projection;
+        this.projection = params.projection!;
         this.brightness = params.brightness;
-        this.tileTransform = tileTransform(params.tileID.canonical, params.projection);
+        this.tileTransform = tileTransform(params.tileID!.canonical, params.projection!);
         this.extraShadowCaster = params.extraShadowCaster;
         this.lut = params.lut;
         this.worldview = params.worldview;
-        this.indoor = params.indoor;
+        this.indoor = params.indoor!;
         this.frcCoverage = params.frcCoverage || null;
         this.elevation = params.elevation || null;
+        this.crossSourceElevationEnabled = !!params.crossSourceElevationEnabled;
         this.terrainEnabled = !!params.terrainEnabled;
     }
 
@@ -767,12 +776,12 @@ class WorkerTile {
             const requiredImageVariants = imageDependencies.get(imageName) || [];
             for (const imageVariant of requiredImageVariants) {
                 const imageVariantStr = imageVariant.toString();
-                const image = images.get(imageVariant.id.toString());
+                const image = images.get(imageVariant.id.toString())!;
                 if (!image.usvg) {
                     imageMap.set(imageVariantStr, image);
                 } else if (!imageRasterizationTasks.has(imageVariantStr)) {
                     imageRasterizationTasks.set(imageVariantStr, imageVariant);
-                    imageMap.set(imageVariantStr, {...image});
+                    imageMap.set(imageVariantStr, ({...image}));
                 }
             }
         }

@@ -535,6 +535,8 @@ export type ModelSourceSpecification = {
     "maxzoom"?: number,
     "minzoom"?: number,
     "tiles"?: Array<string>,
+    "bounds"?: [number, number, number, number],
+    "extra_bounds"?: Array<[number, number, number, number]>,
     "models"?: ModelSourceModelsSpecification
 };
 
@@ -714,8 +716,7 @@ export type LineLayerSpecification = {
          * @experimental This property is experimental and subject to change in future versions.
          */
         "line-width-unit"?: PropertyValueSpecification<"pixels" | "meters">,
-        "line-elevation-ground-scale"?: DataDrivenPropertyValueSpecification<number>,
-        "line-elevation-ground-scale-transition"?: TransitionSpecification
+        "line-elevation-ground-scale"?: DataDrivenPropertyValueSpecification<number>
     },
     "paint"?: {
         "line-opacity"?: DataDrivenPropertyValueSpecification<number>,
@@ -1200,15 +1201,10 @@ export type BuildingLayerSpecification = {
         "building-facade-window"?: DataDrivenPropertyValueSpecification<[number, number]>,
         "building-roof-shape"?: DataDrivenPropertyValueSpecification<"flat" | "hipped" | "gabled" | "parapet" | "mansard" | "skillion" | "pyramidal">,
         "building-height"?: DataDrivenPropertyValueSpecification<number>,
-        "building-height-transition"?: TransitionSpecification,
         "building-base"?: DataDrivenPropertyValueSpecification<number>,
-        "building-base-transition"?: TransitionSpecification,
         "building-flood-light-wall-radius"?: DataDrivenPropertyValueSpecification<number>,
-        "building-flood-light-wall-radius-transition"?: TransitionSpecification,
         "building-flood-light-ground-radius"?: DataDrivenPropertyValueSpecification<number>,
-        "building-flood-light-ground-radius-transition"?: TransitionSpecification,
-        "building-flip-roof-orientation"?: DataDrivenPropertyValueSpecification<boolean>,
-        "building-flip-roof-orientation-transition"?: TransitionSpecification
+        "building-flip-roof-orientation"?: DataDrivenPropertyValueSpecification<boolean>
     },
     "paint"?: {
         "building-opacity"?: PropertyValueSpecification<number>,
@@ -1306,7 +1302,19 @@ export type RasterLayerSpecification = {
         /**
          * @experimental This property is experimental and subject to change in future versions.
          */
-        "raster-elevation-reference"?: "sea" | "ground" | ExpressionSpecification
+        "raster-elevation-reference"?: "sea" | "ground" | ExpressionSpecification,
+        /**
+         * @experimental This property is experimental and subject to change in future versions.
+         */
+        "raster-mask"?: string,
+        /**
+         * @experimental This property is experimental and subject to change in future versions.
+         */
+        "raster-mask-import"?: string,
+        /**
+         * @experimental This property is experimental and subject to change in future versions.
+         */
+        "raster-mask-mode"?: "clip-path-intersect" | "clip-path-exclude"
     },
     "appearances"?: Array<AppearanceSpecification>
 };

@@ -1,5 +1,5 @@
 {
-  "_comment": "Renders a 3-slice donut chart with a center hole (center-size 0.4 of radius), all slices visible",
+  "description": "Renders a 3-slice donut chart with a center hole (center-size 0.4 of radius), all slices visible",
   "version": 8,
   "metadata": {
     "test": {
